@@ -6,7 +6,8 @@ from typing import Callable, TypeVar
 
 from flask import Blueprint, current_app, redirect, render_template, request, session, url_for
 from httpx import HTTPError, InvalidURL
-from supabase import create_client
+from supabase import ClientOptions, create_client
+from supabase_auth._sync.storage import SyncMemoryStorage
 from supabase_auth.errors import AuthError
 
 auth = Blueprint("auth", __name__)
@@ -25,6 +26,9 @@ MESSAGES = {
     "password_required": "새 비밀번호를 입력해 주세요.",
     "email_confirmed": "이메일 인증이 완료되었습니다.",
     "login_success": "로그인되었습니다.",
+    "email_login_success": "email로그인 성공",
+    "kakao_login_success": "카카오 로그인 성공",
+    "kakao_login_failed": "카카오 로그인에 실패했습니다. 다시 시도해 주세요.",
     "logout_success": "로그아웃되었습니다.",
     "reset_failed": "비밀번호를 변경하지 못했습니다. 재설정 링크를 다시 요청해 주세요.",
     "signup_failed": "회원가입 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.",
@@ -71,12 +75,14 @@ def _site_url() -> str:
     return os.getenv("SITE_URL", "http://localhost:5000").rstrip("/")
 
 
-def _client():
+def _client(options=None):
     url = os.getenv("SUPABASE_URL")
     key = os.getenv("SUPABASE_PUBLISHABLE_KEY")
     if not url or not key:
         raise ValueError("Supabase 인증 설정이 없습니다.")
-    return create_client(url, key)
+    if options is None:
+        return create_client(url, key)
+    return create_client(url, key, options=options)
 
 
 def _render(template: str, **context):
@@ -162,8 +168,53 @@ def login():
         current_app.logger.error("Supabase 로그인 응답에 세션 정보가 없습니다.")
         return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
     return redirect(
-        url_for("auth.mypage", success="login_success"), code=303
+        url_for("auth.mypage", success="email_login_success"), code=303
     )
+
+
+@auth.post("/auth/kakao")
+def kakao_login():
+    session.pop("kakao_code_verifier", None)
+    storage = SyncMemoryStorage()
+    try:
+        supabase = _client(ClientOptions(flow_type="pkce", storage=storage))
+        response = supabase.auth.sign_in_with_oauth({
+            "provider": "kakao",
+            "options": {"redirect_to": f"{_site_url()}/auth/kakao/callback"},
+        })
+        verifiers = [
+            value for key, value in storage.storage.items()
+            if key.endswith("-code-verifier")
+        ]
+        if len(verifiers) != 1 or not verifiers[0] or not response.url:
+            current_app.logger.error("카카오 로그인 요청에 PKCE 정보가 없습니다.")
+            return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
+        session["kakao_code_verifier"] = verifiers[0]
+        return redirect(response.url, code=303)
+    except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
+        _log_auth_error(exc, "카카오 로그인")
+        return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
+
+
+@auth.get("/auth/kakao/callback")
+def kakao_callback():
+    verifier = session.pop("kakao_code_verifier", None)
+    code = request.args.get("code", "").strip()
+    if not verifier or not code or request.args.get("error"):
+        return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
+
+    try:
+        response = _client().auth.exchange_code_for_session({
+            "auth_code": code,
+            "code_verifier": verifier,
+        })
+    except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
+        _log_auth_error(exc, "카카오 로그인")
+        return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
+    if not _store_login(response):
+        current_app.logger.error("카카오 로그인 응답에 세션 정보가 없습니다.")
+        return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
+    return redirect(url_for("auth.mypage", success="kakao_login_success"), code=303)
 
 
 @auth.post("/auth/logout")

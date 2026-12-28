@@ -23,6 +23,10 @@ python run.py
 {{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=email
 ```
 
+카카오 로그인은 Supabase Auth를 통해 처리합니다. Supabase 대시보드의 Auth > Sign In / Providers에서 Kakao를 활성화하고 `.env`에 있는 `KAKAO_REST_API_KEY`와 `KAKAO_CLIENT_SECRET` 값을 각각 Client ID와 Client Secret으로 입력하세요. 이 값들은 Flask 앱이 직접 사용하지 않으며 브라우저에 노출하면 안 됩니다.
+
+카카오 개발자 콘솔에서 카카오 로그인을 활성화하고 Redirect URI로 `https://<프로젝트 참조>.supabase.co/auth/v1/callback`을 등록하세요. 기존 `KAKAO_REDIRECT_URI` 값이 다르면 카카오 콘솔의 등록값을 Supabase 콜백으로 변경해야 합니다. Supabase Auth의 Redirect URLs 허용 목록에는 `SITE_URL`에 해당하는 앱 주소의 `/auth/kakao/callback`을 추가하세요. 예를 들어 `SITE_URL=http://localhost:8080`이면 `http://localhost:8080/auth/kakao/callback`입니다. 실제 접속 주소와 `SITE_URL`은 일치해야 합니다.
+
 Azure App Service에서는 Configuration의 애플리케이션 설정에 `SITE_URL`을 배포된 HTTPS 주소로 지정하고, Supabase Site URL과 Redirect URLs에도 같은 호스트의 인증 경로를 등록하세요. Supabase Auth의 SMTP 설정에는 실제 메일 제공자가 안내한 SMTP 호스트와 인증 정보를 입력해야 합니다. 예시용 `smtp.host.com`은 실제 SMTP 서버 주소가 아닙니다.
 
 Flask 세션에는 Supabase 토큰이 포함되므로, `SESSION_FILE_DIR`을 소스 코드 폴더 밖의 접근 제한된 저장소로 지정하세요. 로컬 기본값은 사용자 홈 폴더의 `.vibe_fashion/sessions`이며 Azure App Service에서는 지속 저장소 아래 경로(예: `/home/vibe_fashion/sessions`)를 설정해야 합니다. 파일시스템 세션은 인스턴스 간 공유되지 않으므로 여러 인스턴스로 확장하기 전에 공유 세션 저장소로의 전환을 검토하세요.

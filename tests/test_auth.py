@@ -2,7 +2,9 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
+from supabase import create_client
 from supabase_auth.errors import AuthApiError
 
 from app import create_app
@@ -130,7 +132,7 @@ class AuthTest(unittest.TestCase):
             data={"email": "member@example.com", "password": "test-password"},
         )
         self.assertEqual(response.status_code, 303)
-        self.assertEqual(response.location, "/mypage?success=login_success")
+        self.assertEqual(response.location, "/mypage?success=email_login_success")
         cookie = response.headers["Set-Cookie"]
         self.assertNotIn("access-token", cookie)
         self.assertNotIn("refresh-token", cookie)
@@ -138,13 +140,73 @@ class AuthTest(unittest.TestCase):
             self.assertEqual(flask_session["user_id"], "user-1")
             self.assertEqual(flask_session["access_token"], "access-token")
             self.assertEqual(flask_session["refresh_token"], "refresh-token")
-        response = self.client.get("/mypage")
+        response = self.client.get(response.location)
         self.assertEqual(response.status_code, 200)
         html = response.get_data(as_text=True)
-        self.assertIn("로그인되었습니다", html)
+        self.assertIn("email로그인 성공", html)
+        self.assertNotIn("카카오 로그인 성공", html)
         self.assertIn("마이페이지", html)
         self.assertIn('class="btn btn-dark mt-3" href="/"', html)
         self.assertIn("홈으로 이동", html)
+
+    def test_kakao_pkce_login_uses_server_side_verifier_and_session(self):
+        page = self.client.get("/auth/login").get_data(as_text=True)
+        self.assertIn('action="/auth/kakao"', page)
+        self.assertIn("카카오 로그인", page)
+
+        with patch("app.routes.auth.create_client", wraps=create_client):
+            start = self.client.post("/auth/kakao")
+        self.assertEqual(start.status_code, 303)
+        query = parse_qs(urlsplit(start.location).query)
+        self.assertEqual(query["provider"], ["kakao"])
+        self.assertEqual(query["redirect_to"], ["https://fashion.example/auth/kakao/callback"])
+        self.assertEqual(query["code_challenge_method"], ["s256"])
+        with self.client.session_transaction() as flask_session:
+            verifier = flask_session["kakao_code_verifier"]
+        self.assertNotIn(verifier, start.headers["Set-Cookie"])
+
+        self.supabase.auth.exchange_code_for_session.return_value = self.auth_response()
+        response = self.client.get("/auth/kakao/callback?code=auth-code")
+        self.assertEqual(response.location, "/mypage?success=kakao_login_success")
+        self.supabase.auth.exchange_code_for_session.assert_called_once_with({
+            "auth_code": "auth-code",
+            "code_verifier": verifier,
+        })
+        self.assertNotIn("access-token", response.headers["Set-Cookie"])
+        with self.client.session_transaction() as flask_session:
+            self.assertEqual(flask_session["user_id"], "user-1")
+            self.assertEqual(flask_session["access_token"], "access-token")
+            self.assertNotIn("kakao_code_verifier", flask_session)
+        html = self.client.get(response.location).get_data(as_text=True)
+        self.assertIn("카카오 로그인 성공", html)
+        self.assertNotIn("email로그인 성공", html)
+        replay = self.client.get("/auth/kakao/callback?code=auth-code")
+        self.assertIn("error=kakao_login_failed", replay.location)
+        self.supabase.auth.exchange_code_for_session.assert_called_once()
+
+    def test_kakao_callback_rejects_unsolicited_and_failed_requests(self):
+        response = self.client.get("/auth/kakao/callback?code=unsolicited")
+        self.assertIn("error=kakao_login_failed", response.location)
+        self.supabase.auth.exchange_code_for_session.assert_not_called()
+        with self.client.session_transaction() as flask_session:
+            flask_session["kakao_code_verifier"] = "verifier"
+        response = self.client.get("/auth/kakao/callback?error=access_denied")
+        self.assertIn("error=kakao_login_failed", response.location)
+        with self.client.session_transaction() as flask_session:
+            self.assertNotIn("kakao_code_verifier", flask_session)
+        self.assertIn("카카오 로그인에 실패했습니다", self.client.get(response.location).get_data(as_text=True))
+
+    def test_kakao_callback_reports_exchange_errors(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["kakao_code_verifier"] = "verifier"
+        self.supabase.auth.exchange_code_for_session.side_effect = AuthApiError(
+            "failed", 400, "bad_code_verifier"
+        )
+        with self.assertLogs("app", level="ERROR"):
+            response = self.client.get("/auth/kakao/callback?code=bad-code")
+        self.assertIn("error=kakao_login_failed", response.location)
+        with self.client.session_transaction() as flask_session:
+            self.assertNotIn("kakao_code_verifier", flask_session)
 
     def test_logout_revokes_local_supabase_session_and_clears_flask_session(self):
         with self.client.session_transaction() as flask_session:

@@ -19,6 +19,7 @@
   <form method="post" action="{{ url_for('auth.kakao_login') }}" class="mt-3">
     <button type="submit" class="btn w-100 fw-bold" style="background-color: #FEE500; color: #191919;">카카오 로그인</button>
   </form>
+  <a href="{{ url_for('auth.microsoft_login') }}" class="btn btn-outline-dark w-100 fw-bold mt-3">Microsoft 로그인</a>
   <div class="d-flex justify-content-between mt-3">
     <a href="{{ url_for('auth.signup') }}">회원가입</a>
     <a href="{{ url_for('auth.forgot_password') }}">비밀번호 찾기</a>

@@ -25,7 +25,11 @@ python run.py
 
 카카오 로그인은 Supabase Auth를 통해 처리합니다. Supabase 대시보드의 Auth > Sign In / Providers에서 Kakao를 활성화하고 `.env`에 있는 `KAKAO_REST_API_KEY`와 `KAKAO_CLIENT_SECRET` 값을 각각 Client ID와 Client Secret으로 입력하세요. 이 값들은 Flask 앱이 직접 사용하지 않으며 브라우저에 노출하면 안 됩니다.
 
-카카오 개발자 콘솔에서 카카오 로그인을 활성화하고 Redirect URI로 `https://<프로젝트 참조>.supabase.co/auth/v1/callback`을 등록하세요. 기존 `KAKAO_REDIRECT_URI` 값이 다르면 카카오 콘솔의 등록값을 Supabase 콜백으로 변경해야 합니다. Supabase Auth의 Redirect URLs 허용 목록에는 `SITE_URL`에 해당하는 앱 주소의 `/auth/kakao/callback`을 추가하세요. 예를 들어 `SITE_URL=http://localhost:8080`이면 `http://localhost:8080/auth/kakao/callback`입니다. 실제 접속 주소와 `SITE_URL`은 일치해야 합니다.
+카카오 개발자 콘솔에서 카카오 로그인을 활성화하고 Redirect URI로 `https://<프로젝트 참조>.supabase.co/auth/v1/callback`을 등록하세요. 기존 `KAKAO_REDIRECT_URI` 값이 다르면 카카오 콘솔의 등록값을 Supabase 콜백으로 변경해야 합니다. Supabase Auth의 Redirect URLs 허용 목록에는 `SITE_URL`에 해당하는 앱 주소의 `/auth/callback`을 추가하세요. 예를 들어 `SITE_URL=http://localhost:8080`이면 `http://localhost:8080/auth/callback`입니다. 실제 접속 주소와 `SITE_URL`은 일치해야 합니다.
+
+Microsoft 로그인도 Supabase Auth를 사용합니다. Microsoft Entra 앱 등록에서 원하는 계정 유형을 선택하고 웹 Redirect URI에 `https://<프로젝트 참조>.supabase.co/auth/v1/callback`을 등록하세요. Supabase Auth의 Azure(Microsoft) 제공자를 활성화하고 앱의 Client ID와 Client Secret **값**을 설정하세요. 비밀키는 Flask 코드나 브라우저에 넣지 않습니다. Supabase Redirect URLs에는 카카오와 공통으로 앱의 `/auth/callback`을 등록하세요. 개인 계정 전용 앱은 Supabase Azure Tenant URL을 `https://login.microsoftonline.com/consumers`로 설정해야 합니다. 이메일 검증과 계정 유형별 자세한 설정은 [Supabase 안내](https://supabase.com/docs/guides/auth/social-sign-in/auth-azure)를 참조하세요.
+
+`GET /auth/logout`은 Supabase 기본 설정에 따라 모든 기기의 세션을 로그아웃합니다. 주소를 열거나 링크 미리보기가 요청해도 로그아웃될 수 있으므로 일반 화면의 로그아웃 버튼은 기존처럼 현재 세션만 종료하는 POST를 사용합니다.
 
 Azure App Service에서는 Configuration의 애플리케이션 설정에 `SITE_URL`을 배포된 HTTPS 주소로 지정하고, Supabase Site URL과 Redirect URLs에도 같은 호스트의 인증 경로를 등록하세요. Supabase Auth의 SMTP 설정에는 실제 메일 제공자가 안내한 SMTP 호스트와 인증 정보를 입력해야 합니다. 예시용 `smtp.host.com`은 실제 SMTP 서버 주소가 아닙니다.
 

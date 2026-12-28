@@ -2,7 +2,7 @@
 
 import os
 from functools import wraps
-from typing import Callable, TypeVar
+from typing import Callable, Literal, TypeVar
 
 from flask import Blueprint, current_app, redirect, render_template, request, session, url_for
 from httpx import HTTPError, InvalidURL
@@ -29,6 +29,9 @@ MESSAGES = {
     "email_login_success": "email로그인 성공",
     "kakao_login_success": "카카오 로그인 성공",
     "kakao_login_failed": "카카오 로그인에 실패했습니다. 다시 시도해 주세요.",
+    "microsoft_login_success": "Microsoft 로그인 성공",
+    "microsoft_login_failed": "Microsoft 로그인에 실패했습니다. 다시 시도해 주세요.",
+    "callback_failed": "소셜 로그인에 실패했습니다. 다시 시도해 주세요.",
     "logout_success": "로그아웃되었습니다.",
     "reset_failed": "비밀번호를 변경하지 못했습니다. 재설정 링크를 다시 요청해 주세요.",
     "signup_failed": "회원가입 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.",
@@ -129,6 +132,7 @@ def _store_login(response, login_method: str) -> bool:
     session.clear()
     current_app.session_interface.regenerate(session)
     session["user_id"] = str(user_id)
+    session["email"] = getattr(user, "email", None)
     session["login_method"] = login_method
     session["access_token"] = access_token
     session["refresh_token"] = refresh_token
@@ -173,36 +177,54 @@ def login():
     )
 
 
-@auth.post("/auth/kakao")
-def kakao_login():
-    session.pop("kakao_code_verifier", None)
+def _start_social_login(provider: Literal["kakao", "azure"], method: Literal["kakao", "microsoft"]):
+    session.pop("social_code_verifier", None)
+    session.pop("social_login_method", None)
     storage = SyncMemoryStorage()
     try:
         supabase = _client(ClientOptions(flow_type="pkce", storage=storage))
-        response = supabase.auth.sign_in_with_oauth({
-            "provider": "kakao",
-            "options": {"redirect_to": f"{_site_url()}/auth/kakao/callback"},
-        })
+        if provider == "azure":
+            response = supabase.auth.sign_in_with_oauth({
+                "provider": "azure",
+                "options": {"redirect_to": f"{_site_url()}/auth/callback", "scopes": "email"},
+            })
+        else:
+            response = supabase.auth.sign_in_with_oauth({
+                "provider": "kakao",
+                "options": {"redirect_to": f"{_site_url()}/auth/callback"},
+            })
         verifiers = [
             value for key, value in storage.storage.items()
             if key.endswith("-code-verifier")
         ]
         if len(verifiers) != 1 or not verifiers[0] or not response.url:
-            current_app.logger.error("카카오 로그인 요청에 PKCE 정보가 없습니다.")
-            return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
-        session["kakao_code_verifier"] = verifiers[0]
+            current_app.logger.error("소셜 로그인 요청에 PKCE 정보가 없습니다.")
+            return redirect(url_for("auth.login", error=f"{method}_login_failed"), code=303)
+        session["social_code_verifier"] = verifiers[0]
+        session["social_login_method"] = method
         return redirect(response.url, code=303)
     except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
-        _log_auth_error(exc, "카카오 로그인")
-        return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
+        _log_auth_error(exc, "소셜 로그인")
+        return redirect(url_for("auth.login", error=f"{method}_login_failed"), code=303)
 
 
-@auth.get("/auth/kakao/callback")
-def kakao_callback():
-    verifier = session.pop("kakao_code_verifier", None)
+@auth.post("/auth/kakao")
+def kakao_login():
+    return _start_social_login("kakao", "kakao")
+
+
+@auth.get("/auth/microsoft")
+def microsoft_login():
+    return _start_social_login("azure", "microsoft")
+
+
+@auth.get("/auth/callback")
+def callback():
+    verifier = session.pop("social_code_verifier", None)
+    method = session.pop("social_login_method", None)
     code = request.args.get("code", "").strip()
-    if not verifier or not code or request.args.get("error"):
-        return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
+    if not verifier or method not in {"kakao", "microsoft"} or not code or request.args.get("error"):
+        return redirect(url_for("auth.login", error="callback_failed"), code=303)
 
     try:
         response = _client().auth.exchange_code_for_session({
@@ -210,16 +232,19 @@ def kakao_callback():
             "code_verifier": verifier,
         })
     except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
-        _log_auth_error(exc, "카카오 로그인")
-        return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
-    if not _store_login(response, "kakao"):
-        current_app.logger.error("카카오 로그인 응답에 세션 정보가 없습니다.")
-        return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
-    return redirect(url_for("auth.mypage", success="kakao_login_success"), code=303)
+        _log_auth_error(exc, "소셜 로그인")
+        return redirect(url_for("auth.login", error="callback_failed"), code=303)
+    if not _store_login(response, method):
+        current_app.logger.error("소셜 로그인 응답에 세션 정보가 없습니다.")
+        return redirect(url_for("auth.login", error="callback_failed"), code=303)
+    session["social_login_success"] = method
+    return redirect(url_for("auth.mypage"), code=303)
 
 
-@auth.post("/auth/logout")
+@auth.route("/auth/logout", methods=["GET", "POST"])
 def logout():
+    if request.method == "HEAD":
+        return current_app.response_class(status=405, headers={"Allow": "GET, POST"})
     access_token = session.get("access_token")
     refresh_token = session.get("refresh_token")
     session.clear()
@@ -228,9 +253,16 @@ def logout():
         try:
             supabase = _client()
             supabase.auth.set_session(access_token, refresh_token)
-            supabase.auth.sign_out({"scope": "local"})
+            if request.method == "GET":
+                supabase.auth.sign_out()
+            else:
+                supabase.auth.sign_out({"scope": "local"})
         except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
             _log_auth_error(exc, "로그아웃")
+            return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
+
+    if request.method == "GET":
+        return redirect(url_for("shop.index"), code=303)
 
     return redirect(
         url_for("auth.login", success="logout_success"), code=303
@@ -382,4 +414,5 @@ def reset_password():
 @auth.get("/mypage")
 @login_required
 def mypage():
-    return _render("auth/mypage.html")
+    method = session.pop("social_login_success", None)
+    return _render("auth/mypage.html", social_success_message=MESSAGES.get(f"{method}_login_success"))

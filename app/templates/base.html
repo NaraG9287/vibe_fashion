@@ -20,7 +20,7 @@
         <a class="nav-link" href="{{ url_for('shop.cart') }}">장바구니 <span class="cart-count">{{ cart_count }}</span></a>
         {% if session.get("user_id") %}
         <a class="nav-link" href="{{ url_for('auth.mypage') }}">마이페이지</a>
-        <span class="nav-link" aria-label="로그인 수단">{{ "카카오 로그인" if session.get("login_method") == "kakao" else "이메일 로그인" }}</span>
+        <span class="nav-link" aria-label="로그인 수단">{{ {"kakao": "카카오 로그인", "microsoft": "Microsoft 로그인"}.get(session.get("login_method"), "이메일 로그인") }}</span>
         <form method="post" action="{{ url_for('auth.logout') }}" class="m-0">
           <button type="submit" class="nav-link border-0 bg-transparent p-0">로그아웃</button>
         </form>

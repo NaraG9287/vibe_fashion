@@ -32,7 +32,7 @@ class AuthTest(unittest.TestCase):
     @staticmethod
     def auth_response():
         return SimpleNamespace(
-            user=SimpleNamespace(id="user-1"),
+            user=SimpleNamespace(id="user-1", email="member@example.com"),
             session=SimpleNamespace(
                 access_token="access-token",
                 refresh_token="refresh-token",
@@ -141,7 +141,7 @@ class AuthTest(unittest.TestCase):
             self.assertEqual(flask_session["login_method"], "email")
             self.assertEqual(flask_session["access_token"], "access-token")
             self.assertEqual(flask_session["refresh_token"], "refresh-token")
-        nav = self.client.get("/").get_data(as_text=True)
+        nav = self.client.get("/mypage").get_data(as_text=True)
         self.assertLess(nav.index("이메일 로그인"), nav.index("로그아웃"))
         response = self.client.get(response.location)
         self.assertEqual(response.status_code, 200)
@@ -162,15 +162,15 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(start.status_code, 303)
         query = parse_qs(urlsplit(start.location).query)
         self.assertEqual(query["provider"], ["kakao"])
-        self.assertEqual(query["redirect_to"], ["https://fashion.example/auth/kakao/callback"])
+        self.assertEqual(query["redirect_to"], ["https://fashion.example/auth/callback"])
         self.assertEqual(query["code_challenge_method"], ["s256"])
         with self.client.session_transaction() as flask_session:
-            verifier = flask_session["kakao_code_verifier"]
+            verifier = flask_session["social_code_verifier"]
         self.assertNotIn(verifier, start.headers["Set-Cookie"])
 
         self.supabase.auth.exchange_code_for_session.return_value = self.auth_response()
-        response = self.client.get("/auth/kakao/callback?code=auth-code")
-        self.assertEqual(response.location, "/mypage?success=kakao_login_success")
+        response = self.client.get("/auth/callback?code=auth-code")
+        self.assertEqual(response.location, "/mypage")
         self.supabase.auth.exchange_code_for_session.assert_called_once_with({
             "auth_code": "auth-code",
             "code_verifier": verifier,
@@ -178,41 +178,114 @@ class AuthTest(unittest.TestCase):
         self.assertNotIn("access-token", response.headers["Set-Cookie"])
         with self.client.session_transaction() as flask_session:
             self.assertEqual(flask_session["user_id"], "user-1")
+            self.assertEqual(flask_session["email"], "member@example.com")
             self.assertEqual(flask_session["login_method"], "kakao")
             self.assertEqual(flask_session["access_token"], "access-token")
-            self.assertNotIn("kakao_code_verifier", flask_session)
-        nav = self.client.get("/").get_data(as_text=True)
-        self.assertLess(nav.index("카카오 로그인"), nav.index("로그아웃"))
+            self.assertNotIn("social_code_verifier", flask_session)
         html = self.client.get(response.location).get_data(as_text=True)
         self.assertIn("카카오 로그인 성공", html)
+        self.assertLess(html.index("카카오 로그인"), html.index("로그아웃"))
         self.assertNotIn("email로그인 성공", html)
-        replay = self.client.get("/auth/kakao/callback?code=auth-code")
-        self.assertIn("error=kakao_login_failed", replay.location)
+        replay = self.client.get("/auth/callback?code=auth-code")
+        self.assertIn("error=callback_failed", replay.location)
         self.supabase.auth.exchange_code_for_session.assert_called_once()
 
     def test_kakao_callback_rejects_unsolicited_and_failed_requests(self):
-        response = self.client.get("/auth/kakao/callback?code=unsolicited")
-        self.assertIn("error=kakao_login_failed", response.location)
+        response = self.client.get("/auth/callback?code=unsolicited")
+        self.assertIn("error=callback_failed", response.location)
         self.supabase.auth.exchange_code_for_session.assert_not_called()
         with self.client.session_transaction() as flask_session:
-            flask_session["kakao_code_verifier"] = "verifier"
-        response = self.client.get("/auth/kakao/callback?error=access_denied")
-        self.assertIn("error=kakao_login_failed", response.location)
+            flask_session["social_code_verifier"] = "verifier"
+            flask_session["social_login_method"] = "kakao"
+        response = self.client.get("/auth/callback?error=access_denied")
+        self.assertIn("error=callback_failed", response.location)
         with self.client.session_transaction() as flask_session:
-            self.assertNotIn("kakao_code_verifier", flask_session)
-        self.assertIn("카카오 로그인에 실패했습니다", self.client.get(response.location).get_data(as_text=True))
+            self.assertNotIn("social_code_verifier", flask_session)
+        self.assertIn("소셜 로그인에 실패했습니다", self.client.get(response.location).get_data(as_text=True))
 
     def test_kakao_callback_reports_exchange_errors(self):
         with self.client.session_transaction() as flask_session:
-            flask_session["kakao_code_verifier"] = "verifier"
+            flask_session["social_code_verifier"] = "verifier"
+            flask_session["social_login_method"] = "kakao"
         self.supabase.auth.exchange_code_for_session.side_effect = AuthApiError(
             "failed", 400, "bad_code_verifier"
         )
         with self.assertLogs("app", level="ERROR"):
-            response = self.client.get("/auth/kakao/callback?code=bad-code")
-        self.assertIn("error=kakao_login_failed", response.location)
+            response = self.client.get("/auth/callback?code=bad-code")
+        self.assertIn("error=callback_failed", response.location)
         with self.client.session_transaction() as flask_session:
-            self.assertNotIn("kakao_code_verifier", flask_session)
+            self.assertNotIn("social_code_verifier", flask_session)
+
+    def test_microsoft_login_uses_pkce_shared_callback_and_email(self):
+        page = self.client.get("/auth/login").get_data(as_text=True)
+        self.assertIn('href="/auth/microsoft"', page)
+        with patch("app.routes.auth.create_client", wraps=create_client):
+            start = self.client.get("/auth/microsoft")
+        self.assertEqual(start.status_code, 303)
+        query = parse_qs(urlsplit(start.location).query)
+        self.assertEqual(query["provider"], ["azure"])
+        self.assertEqual(query["scopes"], ["email"])
+        self.assertEqual(query["redirect_to"], ["https://fashion.example/auth/callback"])
+        self.assertEqual(query["code_challenge_method"], ["s256"])
+        with self.client.session_transaction() as flask_session:
+            verifier = flask_session["social_code_verifier"]
+            self.assertEqual(flask_session["social_login_method"], "microsoft")
+        self.assertNotIn(verifier, start.headers["Set-Cookie"])
+        self.supabase.auth.exchange_code_for_session.return_value = self.auth_response()
+        response = self.client.get("/auth/callback?code=auth-code")
+        self.assertEqual(response.location, "/mypage")
+        self.supabase.auth.exchange_code_for_session.assert_called_once_with({
+            "auth_code": "auth-code", "code_verifier": verifier,
+        })
+        self.assertNotIn("access-token", response.headers["Set-Cookie"])
+        self.assertNotIn("refresh-token", response.headers["Set-Cookie"])
+        with self.client.session_transaction() as flask_session:
+            self.assertEqual(flask_session["user_id"], "user-1")
+            self.assertEqual(flask_session["email"], "member@example.com")
+            self.assertEqual(flask_session["login_method"], "microsoft")
+        page = self.client.get(response.location).get_data(as_text=True)
+        self.assertIn("Microsoft 로그인 성공", page)
+        self.assertLess(page.index('aria-label="로그인 수단">Microsoft 로그인'), page.index("로그아웃"))
+        self.assertNotIn("Microsoft 로그인 성공", self.client.get("/mypage").get_data(as_text=True))
+
+    def test_get_logout_revokes_supabase_session_and_redirects_home(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["user_id"] = "user-1"
+            flask_session["email"] = "member@example.com"
+            flask_session["access_token"] = "access-token"
+            flask_session["refresh_token"] = "refresh-token"
+        response = self.client.get("/auth/logout")
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/")
+        self.supabase.auth.set_session.assert_called_once_with("access-token", "refresh-token")
+        self.supabase.auth.sign_out.assert_called_once_with()
+        with self.client.session_transaction() as flask_session:
+            self.assertNotIn("user_id", flask_session)
+            self.assertNotIn("email", flask_session)
+            self.assertNotIn("access_token", flask_session)
+
+    def test_get_logout_surfaces_failure_and_clears_session(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["user_id"] = "user-1"
+            flask_session["access_token"] = "access-token"
+            flask_session["refresh_token"] = "refresh-token"
+        self.supabase.auth.sign_out.side_effect = AuthApiError("failed", 500, "unexpected_failure")
+        with self.assertLogs("app", level="ERROR"):
+            response = self.client.get("/auth/logout")
+        self.assertEqual(response.location, "/auth/login?error=auth_unavailable")
+        with self.client.session_transaction() as flask_session:
+            self.assertNotIn("user_id", flask_session)
+
+    def test_head_logout_does_not_change_session(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["user_id"] = "user-1"
+            flask_session["access_token"] = "access-token"
+            flask_session["refresh_token"] = "refresh-token"
+        response = self.client.head("/auth/logout")
+        self.assertEqual(response.status_code, 405)
+        self.supabase.auth.sign_out.assert_not_called()
+        with self.client.session_transaction() as flask_session:
+            self.assertEqual(flask_session["user_id"], "user-1")
 
     def test_logout_revokes_local_supabase_session_and_clears_flask_session(self):
         with self.client.session_transaction() as flask_session:

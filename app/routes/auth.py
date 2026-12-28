@@ -1,0 +1,333 @@
+"""이메일 기반 인증 라우트."""
+
+import os
+from functools import wraps
+from typing import Callable, TypeVar
+
+from flask import Blueprint, current_app, redirect, render_template, request, session, url_for
+from httpx import HTTPError, InvalidURL
+from supabase import create_client
+from supabase_auth.errors import AuthError
+
+auth = Blueprint("auth", __name__)
+
+_VIEW = TypeVar("_VIEW", bound=Callable)
+
+MESSAGES = {
+    "auth_unavailable": "인증 서비스에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.",
+    "email_not_confirmed": "이메일 인증을 완료한 뒤 로그인해 주세요. 인증 메일을 확인해 주세요.",
+    "invalid_credentials": "이메일 또는 비밀번호를 확인해 주세요.",
+    "invalid_confirmation_link": "인증 링크가 올바르지 않거나 만료되었습니다.",
+    "invalid_reset_link": "비밀번호 재설정 링크가 올바르지 않거나 만료되었습니다. 재설정 메일을 다시 요청해 주세요.",
+    "login_required": "로그인이 필요합니다.",
+    "missing_fields": "이메일과 비밀번호를 모두 입력해 주세요.",
+    "email_required": "이메일 주소를 입력해 주세요.",
+    "password_required": "새 비밀번호를 입력해 주세요.",
+    "email_confirmed": "이메일 인증이 완료되었습니다.",
+    "login_success": "로그인되었습니다.",
+    "logout_success": "로그아웃되었습니다.",
+    "reset_failed": "비밀번호를 변경하지 못했습니다. 재설정 링크를 다시 요청해 주세요.",
+    "signup_failed": "회원가입 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.",
+    "signup_server_error": "Supabase 인증 서버에서 내부 오류(HTTP 500)가 발생했습니다. 프로젝트의 Auth/Postgres 로그를 확인해 주세요.",
+    "signup_email_exists": "이 이메일로 회원가입을 진행할 수 없습니다. 로그인 또는 비밀번호 찾기를 이용해 주세요.",
+    "signup_weak_password": "비밀번호가 안전하지 않습니다. 더 길고 추측하기 어려운 비밀번호를 입력해 주세요.",
+    "signup_invalid_email": "이메일 주소를 확인해 주세요.",
+    "signup_disabled": "현재 이메일 회원가입을 사용할 수 없습니다. 서비스 관리자에게 문의해 주세요.",
+    "signup_email_rate_limited": "인증 메일 발송이 잠시 제한되었습니다. 잠시 후 다시 시도해 주세요.",
+    "signup_email_not_authorized": "이 주소로 메일을 보낼 수 없습니다. 서비스 관리자에게 문의해 주세요.",
+    "signup_validation_failed": "회원가입 요청이 거부되었습니다. 이메일·비밀번호와 Supabase의 허용 리디렉션 주소를 확인해 주세요.",
+    "password_reset_email_sent": "비밀번호 재설정 안내 메일을 요청했습니다. 메일함을 확인해 주세요.",
+    "password_reset_success": "비밀번호가 변경되었습니다. 새 비밀번호로 로그인해 주세요.",
+    "signup_email_sent": "인증 메일을 보냈습니다. 메일함에서 인증을 완료해 주세요.",
+}
+
+_SIGNUP_ERROR_MAP = {
+    "email_exists": "signup_email_exists",
+    "user_already_exists": "signup_email_exists",
+    "weak_password": "signup_weak_password",
+    "email_address_invalid": "signup_invalid_email",
+    "signup_disabled": "signup_disabled",
+    "email_provider_disabled": "signup_disabled",
+    "over_email_send_rate_limit": "signup_email_rate_limited",
+    "email_address_not_authorized": "signup_email_not_authorized",
+    "validation_failed": "signup_validation_failed",
+    "unexpected_failure": "signup_server_error",
+}
+
+
+def login_required(view: _VIEW) -> _VIEW:
+    """로그인하지 않은 사용자를 로그인 페이지로 안내합니다."""
+
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not session.get("user_id"):
+            return redirect(url_for("auth.login", error="login_required"))
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def _site_url() -> str:
+    return os.getenv("SITE_URL", "http://localhost:5000").rstrip("/")
+
+
+def _client():
+    url = os.getenv("SUPABASE_URL")
+    key = os.getenv("SUPABASE_PUBLISHABLE_KEY")
+    if not url or not key:
+        raise ValueError("Supabase 인증 설정이 없습니다.")
+    return create_client(url, key)
+
+
+def _render(template: str, **context):
+    context["error_message"] = MESSAGES.get(request.args.get("error"))
+    context["success_message"] = MESSAGES.get(request.args.get("success"))
+    context["error_detail"] = None
+    if (
+        request.endpoint == "auth.signup"
+        and request.args.get("error") in {"signup_failed", "signup_server_error"}
+    ):
+        details = []
+        error_type = request.args.get("error_type", "")
+        error_code = request.args.get("error_code", "")
+        status = request.args.get("status", "")
+        if error_type.isascii() and error_type.replace("_", "").isalnum():
+            details.append(f"유형: {error_type}")
+        if error_code.isascii() and error_code.replace("_", "").isalnum():
+            details.append(f"코드: {error_code}")
+        if status.isascii() and status.isdigit() and 400 <= int(status) <= 599:
+            details.append(f"HTTP {status}")
+        if details:
+            context["error_detail"] = "진단 정보: " + ", ".join(details)
+    return render_template(template, **context)
+
+
+def _log_auth_error(exc: Exception, operation: str = "인증 요청") -> None:
+    current_app.logger.error(
+        "Supabase %s 실패 (오류 유형: %s, 상태 코드: %s, 오류 코드: %s)",
+        operation,
+        type(exc).__name__,
+        getattr(exc, "status", "-"),
+        getattr(exc, "code", "-"),
+    )
+
+
+def _store_login(response) -> bool:
+    user = getattr(response, "user", None)
+    auth_session = getattr(response, "session", None)
+    user_id = getattr(user, "id", None)
+    access_token = getattr(auth_session, "access_token", None)
+    refresh_token = getattr(auth_session, "refresh_token", None)
+    if not user_id or not access_token or not refresh_token:
+        return False
+    session.clear()
+    current_app.session_interface.regenerate(session)
+    session["user_id"] = str(user_id)
+    session["access_token"] = access_token
+    session["refresh_token"] = refresh_token
+    return True
+
+
+@auth.route("/auth/login", methods=["GET", "POST"])
+def login():
+    if request.method == "GET":
+        return _render("auth/login.html")
+
+    email = request.form.get("email", "").strip()
+    password = request.form.get("password", "")
+    if not email or not password:
+        return redirect(url_for("auth.login", error="missing_fields"), code=303)
+
+    try:
+        response = _client().auth.sign_in_with_password(
+            {"email": email, "password": password}
+        )
+    except AuthError as exc:
+        error_code = getattr(exc, "code", None)
+        if error_code == "email_not_confirmed" or "email not confirmed" in str(exc).lower():
+            return redirect(
+                url_for("auth.login", error="email_not_confirmed"), code=303
+            )
+        if error_code == "invalid_credentials":
+            return redirect(
+                url_for("auth.login", error="invalid_credentials"), code=303
+            )
+        _log_auth_error(exc)
+        return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
+    except (HTTPError, InvalidURL, ValueError) as exc:
+        _log_auth_error(exc)
+        return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
+
+    if not _store_login(response):
+        current_app.logger.error("Supabase 로그인 응답에 세션 정보가 없습니다.")
+        return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
+    return redirect(
+        url_for("auth.mypage", success="login_success"), code=303
+    )
+
+
+@auth.post("/auth/logout")
+def logout():
+    access_token = session.get("access_token")
+    refresh_token = session.get("refresh_token")
+    session.clear()
+
+    if access_token and refresh_token:
+        try:
+            supabase = _client()
+            supabase.auth.set_session(access_token, refresh_token)
+            supabase.auth.sign_out({"scope": "local"})
+        except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
+            _log_auth_error(exc, "로그아웃")
+
+    return redirect(
+        url_for("auth.login", success="logout_success"), code=303
+    )
+
+
+@auth.route("/auth/signup", methods=["GET", "POST"])
+def signup():
+    if request.method == "GET":
+        return _render("auth/signup.html")
+
+    email = request.form.get("email", "").strip()
+    password = request.form.get("password", "")
+    if not email or not password:
+        return redirect(url_for("auth.signup", error="missing_fields"), code=303)
+
+    try:
+        _client().auth.sign_up(
+            {
+                "email": email,
+                "password": password,
+                "options": {
+                    "email_redirect_to": f"{_site_url()}/auth/confirm",
+                },
+            }
+        )
+    except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
+        _log_auth_error(exc, "회원가입")
+        error_code = _SIGNUP_ERROR_MAP.get(
+            getattr(exc, "code", None),
+            "signup_failed",
+        )
+        error_params = {"error": error_code}
+        if error_code in {"signup_failed", "signup_server_error"}:
+            error_params["error_type"] = type(exc).__name__
+            auth_error_code = getattr(exc, "code", None)
+            if isinstance(auth_error_code, str):
+                error_params["error_code"] = auth_error_code
+            status = getattr(exc, "status", None)
+            if isinstance(status, int) and not isinstance(status, bool):
+                error_params["status"] = str(status)
+        return redirect(url_for("auth.signup", **error_params), code=303)
+    return redirect(
+        url_for("auth.signup_complete", success="signup_email_sent"), code=303
+    )
+
+
+@auth.get("/auth/signup-complete")
+def signup_complete():
+    return _render("auth/signup_complete.html")
+
+
+@auth.get("/auth/confirm")
+def confirm_email():
+    token_hash = request.args.get("token_hash", "").strip()
+    token_type = request.args.get("type", "email")
+    if not token_hash or token_type not in {"email", "signup"}:
+        return redirect(
+            url_for("auth.login", error="invalid_confirmation_link"), code=303
+        )
+
+    try:
+        response = _client().auth.verify_otp(
+            {"token_hash": token_hash, "type": token_type}
+        )
+    except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
+        _log_auth_error(exc)
+        return redirect(
+            url_for("auth.login", error="invalid_confirmation_link"), code=303
+        )
+
+    if not _store_login(response):
+        current_app.logger.error("Supabase 인증 응답에 세션 정보가 없습니다.")
+        return redirect(
+            url_for("auth.login", error="invalid_confirmation_link"), code=303
+        )
+    return redirect(
+        url_for("auth.mypage", success="email_confirmed"), code=303
+    )
+
+
+@auth.route("/auth/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    if request.method == "GET":
+        return _render("auth/forgot_password.html")
+
+    email = request.form.get("email", "").strip()
+    if not email:
+        return redirect(
+            url_for("auth.forgot_password", error="email_required"), code=303
+        )
+    try:
+        _client().auth.reset_password_for_email(
+            email,
+            options={"redirect_to": f"{_site_url()}/auth/reset-password"},
+        )
+    except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
+        _log_auth_error(exc)
+        return redirect(
+            url_for("auth.forgot_password", error="auth_unavailable"), code=303
+        )
+    return redirect(
+        url_for(
+            "auth.forgot_password",
+            success="password_reset_email_sent",
+        ),
+        code=303,
+    )
+
+
+@auth.route("/auth/reset-password", methods=["GET", "POST"])
+def reset_password():
+    if request.method == "GET":
+        return _render("auth/reset_password.html")
+
+    password = request.form.get("password", "")
+    access_token = request.form.get("access_token", "")
+    refresh_token = request.form.get("refresh_token", "")
+    if not password:
+        return redirect(
+            url_for("auth.reset_password", error="password_required"), code=303
+        )
+    if not access_token or not refresh_token:
+        return redirect(
+            url_for("auth.reset_password", error="invalid_reset_link"), code=303
+        )
+
+    session.clear()
+    session["access_token"] = access_token
+    session["refresh_token"] = refresh_token
+    try:
+        supabase = _client()
+        supabase.auth.set_session(
+            session["access_token"], session["refresh_token"]
+        )
+        supabase.auth.update_user({"password": password})
+    except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
+        session.clear()
+        _log_auth_error(exc)
+        return redirect(
+            url_for("auth.reset_password", error="reset_failed"), code=303
+        )
+    session.clear()
+    return redirect(
+        url_for("auth.login", success="password_reset_success"), code=303
+    )
+
+
+@auth.get("/mypage")
+@login_required
+def mypage():
+    return _render("auth/mypage.html")

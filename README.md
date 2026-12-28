@@ -13,9 +13,19 @@ python -m pip install -r requirements.txt
 python run.py
 ```
 
-설치 후 Windows에서는 프로젝트 폴더의 `run.bat`을 실행할 수 있습니다. 서버가 시작되면 브라우저에서 http://127.0.0.1:8080 을 자동으로 엽니다.
+설치 후 Windows에서는 프로젝트 폴더의 `run.bat`을 실행할 수 있습니다. 서버가 시작되면 브라우저에서 http://localhost:5000 을 자동으로 엽니다.
 
 프로젝트 폴더의 `.env`에 `SUPABASE_URL`과 `SUPABASE_PUBLISHABLE_KEY`를 설정하세요. Supabase의 `products` 테이블에 대한 공개 조회 권한이 필요합니다. 상품, Bootstrap과 이미지를 불러오려면 PC가 인터넷에 연결되어 있어야 합니다.
+
+이메일 인증을 사용하려면 Supabase Auth의 Site URL을 `http://localhost:5000`으로 설정하고, Redirect URLs 허용 목록에 `http://localhost:5000/auth/confirm`과 `http://localhost:5000/auth/reset-password`를 추가하세요. 다른 주소로 앱에 접속한다면 `SITE_URL` 환경 변수도 그 주소에 맞춰 설정해야 합니다. Supabase의 가입 확인 메일 템플릿 링크는 아래와 같이 OTP 해시를 앱으로 전달해야 합니다.
+
+```text
+{{ .SiteURL }}/auth/confirm?token_hash={{ .TokenHash }}&type=email
+```
+
+Azure App Service에서는 Configuration의 애플리케이션 설정에 `SITE_URL`을 배포된 HTTPS 주소로 지정하고, Supabase Site URL과 Redirect URLs에도 같은 호스트의 인증 경로를 등록하세요. Supabase Auth의 SMTP 설정에는 실제 메일 제공자가 안내한 SMTP 호스트와 인증 정보를 입력해야 합니다. 예시용 `smtp.host.com`은 실제 SMTP 서버 주소가 아닙니다.
+
+Flask 세션에는 Supabase 토큰이 포함되므로, `SESSION_FILE_DIR`을 소스 코드 폴더 밖의 접근 제한된 저장소로 지정하세요. 로컬 기본값은 사용자 홈 폴더의 `.vibe_fashion/sessions`이며 Azure App Service에서는 지속 저장소 아래 경로(예: `/home/vibe_fashion/sessions`)를 설정해야 합니다. 파일시스템 세션은 인스턴스 간 공유되지 않으므로 여러 인스턴스로 확장하기 전에 공유 세션 저장소로의 전환을 검토하세요.
 
 쇼핑몰을 실행할 때는 `tests/test_shop.py`가 아니라 `run.py`를 실행하세요. 테스트 파일은 아래 테스트 명령으로 실행합니다.
 

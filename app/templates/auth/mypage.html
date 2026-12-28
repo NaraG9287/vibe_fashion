@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}마이페이지 | VIBE-FASHION{% endblock %}
+{% block content %}
+<section class="container py-5" style="max-width: 640px;">
+  <h1 class="h2 mb-4">마이페이지</h1>
+  {% if success_message %}<div class="alert alert-success" role="alert">{{ success_message }}</div>{% endif %}
+  <p>로그인되었습니다.</p>
+  <a class="btn btn-dark mt-3" href="{{ url_for('shop.index') }}">홈으로 이동</a>
+</section>
+{% endblock %}

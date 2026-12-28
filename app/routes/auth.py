@@ -118,7 +118,7 @@ def _log_auth_error(exc: Exception, operation: str = "인증 요청") -> None:
     )
 
 
-def _store_login(response) -> bool:
+def _store_login(response, login_method: str) -> bool:
     user = getattr(response, "user", None)
     auth_session = getattr(response, "session", None)
     user_id = getattr(user, "id", None)
@@ -129,6 +129,7 @@ def _store_login(response) -> bool:
     session.clear()
     current_app.session_interface.regenerate(session)
     session["user_id"] = str(user_id)
+    session["login_method"] = login_method
     session["access_token"] = access_token
     session["refresh_token"] = refresh_token
     return True
@@ -164,7 +165,7 @@ def login():
         _log_auth_error(exc)
         return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
 
-    if not _store_login(response):
+    if not _store_login(response, "email"):
         current_app.logger.error("Supabase 로그인 응답에 세션 정보가 없습니다.")
         return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
     return redirect(
@@ -211,7 +212,7 @@ def kakao_callback():
     except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
         _log_auth_error(exc, "카카오 로그인")
         return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
-    if not _store_login(response):
+    if not _store_login(response, "kakao"):
         current_app.logger.error("카카오 로그인 응답에 세션 정보가 없습니다.")
         return redirect(url_for("auth.login", error="kakao_login_failed"), code=303)
     return redirect(url_for("auth.mypage", success="kakao_login_success"), code=303)
@@ -301,7 +302,7 @@ def confirm_email():
             url_for("auth.login", error="invalid_confirmation_link"), code=303
         )
 
-    if not _store_login(response):
+    if not _store_login(response, "email"):
         current_app.logger.error("Supabase 인증 응답에 세션 정보가 없습니다.")
         return redirect(
             url_for("auth.login", error="invalid_confirmation_link"), code=303

@@ -138,8 +138,11 @@ class AuthTest(unittest.TestCase):
         self.assertNotIn("refresh-token", cookie)
         with self.client.session_transaction() as flask_session:
             self.assertEqual(flask_session["user_id"], "user-1")
+            self.assertEqual(flask_session["login_method"], "email")
             self.assertEqual(flask_session["access_token"], "access-token")
             self.assertEqual(flask_session["refresh_token"], "refresh-token")
+        nav = self.client.get("/").get_data(as_text=True)
+        self.assertLess(nav.index("이메일 로그인"), nav.index("로그아웃"))
         response = self.client.get(response.location)
         self.assertEqual(response.status_code, 200)
         html = response.get_data(as_text=True)
@@ -175,8 +178,11 @@ class AuthTest(unittest.TestCase):
         self.assertNotIn("access-token", response.headers["Set-Cookie"])
         with self.client.session_transaction() as flask_session:
             self.assertEqual(flask_session["user_id"], "user-1")
+            self.assertEqual(flask_session["login_method"], "kakao")
             self.assertEqual(flask_session["access_token"], "access-token")
             self.assertNotIn("kakao_code_verifier", flask_session)
+        nav = self.client.get("/").get_data(as_text=True)
+        self.assertLess(nav.index("카카오 로그인"), nav.index("로그아웃"))
         html = self.client.get(response.location).get_data(as_text=True)
         self.assertIn("카카오 로그인 성공", html)
         self.assertNotIn("email로그인 성공", html)
@@ -231,6 +237,7 @@ class AuthTest(unittest.TestCase):
         self.supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
         with self.client.session_transaction() as flask_session:
             self.assertNotIn("user_id", flask_session)
+            self.assertNotIn("login_method", flask_session)
             self.assertNotIn("access_token", flask_session)
             self.assertNotIn("refresh_token", flask_session)
         self.assertEqual(self.client.get("/mypage").status_code, 302)

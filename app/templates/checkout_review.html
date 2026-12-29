@@ -34,10 +34,10 @@
         <div class="mb-3">
           <label class="form-label" for="phone">휴대폰 번호</label>
           <input class="form-control" id="phone" name="phone" type="tel"
-                 autocomplete="tel" inputmode="tel" pattern="010-[0-9]{4}-[0-9]{4}|010[0-9]{8}"
+                 autocomplete="tel" inputmode="tel" pattern="010-[0-9]{4}-[0-9]{4}|010[0-9]{8}" maxlength="13"
                  placeholder="010-0000-0000" value="{{ form_values.get('phone', '') }}" required
                  aria-describedby="phone-help">
-          <div class="form-text" id="phone-help">010-0000-0000 또는 하이픈(-) 없이 01000000000 형식으로 입력해 주세요.</div>
+          <div class="form-text" id="phone-help">010-1234-5678 또는 하이픈(-) 없이 01012345678 형식으로 입력해 주세요.</div>
         </div>
         <div class="mb-3">
           <label class="form-label" for="address">배송 주소</label>
@@ -67,6 +67,16 @@
   </div>
 </section>
 <script>
+  const phoneInput = document.getElementById("phone");
+  phoneInput.addEventListener("input", () => {
+    // 숫자와 하이픈만 남기고, 숫자는 11자리까지만 받습니다.
+    let digits = 0;
+    const value = phoneInput.value
+      .replace(/[^0-9-]/g, "")
+      .replace(/[0-9]/g, (digit) => (++digits <= 11 ? digit : ""));
+    if (value !== phoneInput.value) phoneInput.value = value;
+  });
+
   document.getElementById("checkout-form").addEventListener("submit", () => {
     document.querySelectorAll("[data-checkout-submit]").forEach((button) => {
       button.disabled = true;

@@ -34,10 +34,10 @@
         <div class="mb-3">
           <label class="form-label" for="phone">휴대폰 번호</label>
           <input class="form-control" id="phone" name="phone" type="tel"
-                 autocomplete="tel" inputmode="tel" pattern="010-[0-9]{4}-[0-9]{4}"
+                 autocomplete="tel" inputmode="tel" pattern="010-[0-9]{4}-[0-9]{4}|010[0-9]{8}"
                  placeholder="010-0000-0000" value="{{ form_values.get('phone', '') }}" required
                  aria-describedby="phone-help">
-          <div class="form-text" id="phone-help">010-0000-0000 형식으로 입력해 주세요.</div>
+          <div class="form-text" id="phone-help">010-0000-0000 또는 하이픈(-) 없이 01000000000 형식으로 입력해 주세요.</div>
         </div>
         <div class="mb-3">
           <label class="form-label" for="address">배송 주소</label>

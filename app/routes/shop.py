@@ -194,6 +194,12 @@ def cart_amounts(items):
     return subtotal, shipping, subtotal + shipping
 
 
+def normalize_phone(value):
+    """하이픈 유무와 관계없이 010-0000-0000 형식으로 바꾸고, 잘못된 번호는 None을 반환합니다."""
+    match = re.fullmatch(r"010(-?)([0-9]{4})\1([0-9]{4})", value)
+    return f"010-{match[2]}-{match[3]}" if match else None
+
+
 def dummy_payment_enabled():
     return os.getenv("APP_ENV") == "test"
 
@@ -685,8 +691,8 @@ def checkout():
     }
     if not form_values["recipient_name"]:
         error_message = "수령인 이름을 입력해 주세요."
-    elif not re.fullmatch(r"010-\d{4}-\d{4}", form_values["phone"]):
-        error_message = "휴대폰 번호를 010-0000-0000 형식으로 입력해 주세요."
+    elif not normalize_phone(form_values["phone"]):
+        error_message = "휴대폰 번호를 010-0000-0000 또는 01000000000 형식으로 입력해 주세요."
     elif len(form_values["address"]) < 5:
         error_message = "배송 주소를 5자 이상 입력해 주세요."
     else:
@@ -753,8 +759,8 @@ def create_order():
 
     if not recipient_name:
         error_message = "수령인 이름을 입력해 주세요."
-    elif not re.fullmatch(r"010-\d{4}-\d{4}", recipient_phone):
-        error_message = "휴대폰 번호를 010-0000-0000 형식으로 입력해 주세요."
+    elif not normalize_phone(recipient_phone):
+        error_message = "휴대폰 번호를 010-0000-0000 또는 01000000000 형식으로 입력해 주세요."
     elif len(shipping_address) < 5:
         error_message = "배송 주소를 5자 이상 입력해 주세요."
     else:
@@ -779,7 +785,7 @@ def create_order():
                 "order_number": order_number,
                 "shipping_address": shipping_address,
                 "recipient_name": recipient_name,
-                "recipient_phone": recipient_phone,
+                "recipient_phone": normalize_phone(recipient_phone),
                 "shipping_memo": form_values["memo"] or None,
             })
             .select("id")

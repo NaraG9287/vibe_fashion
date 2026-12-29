@@ -352,11 +352,11 @@ class ShopTest(unittest.TestCase):
         self.user_cart_query.execute.return_value.data = [cart_row()]
         response = self.client.post("/checkout", data={
             "recipient_name": "받는 사람",
-            "phone": "01012345678",
+            "phone": "010-12345678",
             "address": "서울",
         })
         self.assertEqual(response.status_code, 400)
-        self.assertIn("010-0000-0000 형식", response.get_data(as_text=True))
+        self.assertIn("휴대폰 번호를 010-0000-0000", response.get_data(as_text=True))
         self.assertIn('value="받는 사람"', response.get_data(as_text=True))
         self.user_carts_table.delete.assert_not_called()
 
@@ -376,7 +376,7 @@ class ShopTest(unittest.TestCase):
         with patch.dict("os.environ", {"APP_ENV": "production"}):
             response = self.client.post("/order/create", json={
                 "recipient_name": "받는 사람",
-                "recipient_phone": "010-1234-5678",
+                "recipient_phone": "01012345678",
                 "shipping_address": "서울시 강남구",
                 "memo": "문 앞에 놓아 주세요",
             })
@@ -552,7 +552,7 @@ class ShopTest(unittest.TestCase):
         self.user_cart_query.execute.return_value.data = [cart_row()]
         response = self.client.post("/order/create", json={
             "recipient_name": "받는 사람",
-            "recipient_phone": "01012345678",
+            "recipient_phone": "0101234567",
             "shipping_address": "서울시 강남구",
         })
         self.assertEqual(response.status_code, 400)

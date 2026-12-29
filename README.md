@@ -15,7 +15,7 @@ python run.py
 
 설치 후 Windows에서는 프로젝트 폴더의 `run.bat`을 실행할 수 있습니다. 서버가 시작되면 브라우저에서 http://localhost:5000 을 자동으로 엽니다.
 
-프로젝트 폴더의 `.env`에 `SUPABASE_URL`과 `SUPABASE_PUBLISHABLE_KEY`를 설정하세요. Supabase의 `products` 테이블에 대한 공개 조회 권한이 필요합니다. 상품, Bootstrap과 이미지를 불러오려면 PC가 인터넷에 연결되어 있어야 합니다.
+프로젝트 폴더의 `.env`에 `SUPABASE_URL`과 `SUPABASE_PUBLISHABLE_KEY`를 설정하세요. Supabase의 `products` 테이블에 대한 공개 조회 권한이 필요합니다. 상품 상세 페이지의 옵션 선택에는 `product_options` 테이블의 `color`, `size`, `stock` 컬럼에 대한 공개 조회 권한도 필요합니다. 상품, Bootstrap과 이미지를 불러오려면 PC가 인터넷에 연결되어 있어야 합니다.
 
 이메일 인증을 사용하려면 Supabase Auth의 Site URL을 `http://localhost:5000`으로 설정하고, Redirect URLs 허용 목록에 `http://localhost:5000/auth/confirm`과 `http://localhost:5000/auth/reset-password`를 추가하세요. 다른 주소로 앱에 접속한다면 `SITE_URL` 환경 변수도 그 주소에 맞춰 설정해야 합니다. Supabase의 가입 확인 메일 템플릿 링크는 아래와 같이 OTP 해시를 앱으로 전달해야 합니다.
 

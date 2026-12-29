@@ -22,16 +22,20 @@
     <div>
       <article class="product-card">
         <div class="product-image">
-          <img src="{{ product.thumbnail_url }}" alt="{{ product.name }}" loading="lazy">
+          <a href="{{ url_for('shop.product_detail', product_id=product.id) }}">
+            <img src="{{ product.thumbnail_url }}" alt="{{ product.name }}" loading="lazy">
+          </a>
           <span class="product-number">0{{ loop.index }}</span>
         </div>
         <div class="product-details">
-          <h3>{{ product.name }}</h3>
-          <p class="product-price">{{ product.formatted_price }}</p>
-          <form method="post" action="{{ url_for('shop.add_to_cart') }}">
-            <input type="hidden" name="product_id" value="{{ product.id }}">
-            <button type="submit" class="btn product-button">장바구니에 담기 <span aria-hidden="true">+</span></button>
-          </form>
+          <h3><a href="{{ url_for('shop.product_detail', product_id=product.id) }}">{{ product.name }}</a></h3>
+          <p class="product-price mb-0">
+            {% if product.has_sale_price %}
+            <span class="text-secondary text-decoration-line-through fw-normal me-2">{{ product.formatted_regular_price }}</span>
+            {% endif %}
+            <span>{{ product.formatted_price }}</span>
+          </p>
+          <a class="btn product-button mt-3" href="{{ url_for('shop.product_detail', product_id=product.id) }}">상품 상세 보기 <span aria-hidden="true">+</span></a>
         </div>
       </article>
     </div>

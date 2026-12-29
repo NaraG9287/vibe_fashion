@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}{{ product.name }} | VIBE-FASHION{% endblock %}
+{% block content %}
+<section class="container inner-page">
+  <p class="eyebrow">PRODUCT DETAILS</p>
+  <div class="row g-4 g-lg-5 align-items-start">
+    <div class="col-12 col-md-6">
+      <div class="product-detail-image rounded overflow-hidden bg-light">
+        <img class="w-100 h-100 object-fit-cover" src="{{ product.thumbnail_url }}" alt="{{ product.name }}">
+      </div>
+    </div>
+    <div class="col-12 col-md-6">
+      <h1 class="page-title mb-3">{{ product.name }}</h1>
+      <p class="product-detail-price mb-4">
+        {% if product.has_sale_price %}
+        <span class="text-secondary text-decoration-line-through fw-normal me-2">{{ product.formatted_regular_price }}</span>
+        {% endif %}
+        <strong>{{ product.formatted_price }}</strong>
+      </p>
+      <form method="post" action="{{ url_for('shop.add_to_cart') }}" id="product-form"
+            data-sizes-url="{{ url_for('shop.product_sizes', product_id=product.id) }}">
+        <input type="hidden" name="product_id" value="{{ product.id }}">
+        <div class="mb-3">
+          <label class="form-label fw-semibold" for="color">색상</label>
+          <select class="form-select" id="color" name="color" required>
+            <option value="">색상을 선택해 주세요</option>
+            {% for color in colors %}
+            <option value="{{ color }}">{{ color }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="mb-3">
+          <label class="form-label fw-semibold" for="size">사이즈</label>
+          <select class="form-select" id="size" name="size" required disabled>
+            <option value="">색상을 먼저 선택해 주세요</option>
+          </select>
+        </div>
+        <div class="mb-4">
+          <label class="form-label fw-semibold" for="quantity">수량</label>
+          <input class="form-control" id="quantity" name="quantity" type="number" min="1" max="10" value="1" required disabled>
+          <div class="form-text" id="stock-message" aria-live="polite">사이즈를 선택해 주세요.</div>
+        </div>
+        <div class="alert alert-danger d-none" id="option-error" role="alert"></div>
+        <button class="btn btn-dark w-100 py-3" id="add-to-cart" type="submit" disabled>장바구니 담기</button>
+      </form>
+    </div>
+  </div>
+</section>
+<script>
+  const form = document.getElementById("product-form");
+  const colorSelect = document.getElementById("color");
+  const sizeSelect = document.getElementById("size");
+  const quantityInput = document.getElementById("quantity");
+  const stockMessage = document.getElementById("stock-message");
+  const errorMessage = document.getElementById("option-error");
+  const addToCartButton = document.getElementById("add-to-cart");
+
+  function resetSizes(message) {
+    sizeSelect.replaceChildren(new Option(message, ""));
+    sizeSelect.disabled = true;
+    quantityInput.disabled = true;
+    addToCartButton.disabled = true;
+    stockMessage.textContent = "사이즈를 선택해 주세요.";
+  }
+
+  colorSelect.addEventListener("change", async () => {
+    resetSizes("사이즈를 선택해 주세요");
+    errorMessage.classList.add("d-none");
+    if (!colorSelect.value) return;
+
+    try {
+      const url = new URL(form.dataset.sizesUrl, window.location.origin);
+      url.searchParams.set("color", colorSelect.value);
+      const response = await fetch(url);
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "옵션을 불러오지 못했습니다.");
+      for (const option of result.sizes) {
+        const soldOut = option.stock === 0;
+        const sizeOption = new Option(
+          soldOut ? `${option.size} (품절)` : option.size,
+          option.size
+        );
+        sizeOption.disabled = soldOut;
+        sizeOption.dataset.stock = option.stock;
+        sizeSelect.add(sizeOption);
+      }
+      if (result.sizes.length === 0) {
+        resetSizes("선택 가능한 사이즈가 없습니다");
+      } else {
+        sizeSelect.disabled = false;
+      }
+    } catch (error) {
+      errorMessage.textContent = error.message;
+      errorMessage.classList.remove("d-none");
+      resetSizes("사이즈를 선택해 주세요");
+    }
+  });
+
+  sizeSelect.addEventListener("change", () => {
+    const selected = sizeSelect.selectedOptions[0];
+    if (!selected || !selected.value) {
+      quantityInput.disabled = true;
+      addToCartButton.disabled = true;
+      stockMessage.textContent = "사이즈를 선택해 주세요.";
+      return;
+    }
+    const stock = Number(selected.dataset.stock);
+    quantityInput.max = Math.min(10, stock);
+    quantityInput.value = 1;
+    quantityInput.disabled = stock < 1;
+    addToCartButton.disabled = stock < 1;
+    stockMessage.textContent = `재고 ${stock}개`;
+  });
+</script>
+{% endblock %}

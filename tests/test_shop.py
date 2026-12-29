@@ -27,11 +27,22 @@ class ShopTest(unittest.TestCase):
         self.create_client = patch("app.routes.shop.create_client").start()
         self.addCleanup(patch.stopall)
         self.query = MagicMock()
-        self.create_client.return_value.table.return_value.select.return_value = self.query
+        self.options_query = MagicMock()
+        self.product_table = MagicMock()
+        self.options_table = MagicMock()
+        self.product_table.select.return_value = self.query
+        self.options_table.select.return_value = self.options_query
+        self.create_client.return_value.table.side_effect = lambda table: {
+            "products": self.product_table,
+            "product_options": self.options_table,
+        }[table]
         self.query.eq.return_value = self.query
         self.query.limit.return_value = self.query
         self.query.in_.return_value = self.query
         self.query.execute.return_value.data = [PRODUCT.copy()]
+        self.options_query.eq.return_value = self.options_query
+        self.options_query.order.return_value = self.options_query
+        self.options_query.execute.return_value.data = []
         app = create_app()
         app.config.update(TESTING=True, SECRET_KEY="test-key")
         self.client = app.test_client()
@@ -55,6 +66,58 @@ class ShopTest(unittest.TestCase):
         self.query.eq.assert_any_call("is_active", True)
         self.query.eq.assert_any_call("is_featured", True)
         self.query.limit.assert_called_once_with(4)
+
+    def test_product_detail_displays_prices_and_distinct_colors(self):
+        self.options_query.execute.return_value.data = [
+            {"color": "검정"}, {"color": "검정"}, {"color": "아이보리"},
+        ]
+        response = self.client.get("/products/" + PRODUCT_ID)
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        for expected in ("베이직 크롭 티셔츠", "https://example.com/tee.jpg",
+                         "29,900원", "19,900원", "검정", "아이보리"):
+            self.assertIn(expected, html)
+        self.assertEqual(html.count('<option value="검정">'), 1)
+        self.options_table.select.assert_called_once_with("color")
+        self.options_query.eq.assert_any_call("product_id", PRODUCT_ID)
+
+    def test_product_detail_uses_zero_sale_price_and_returns_sizes_by_color(self):
+        zero_sale = PRODUCT.copy()
+        zero_sale["sale_price"] = 0
+        self.query.execute.return_value.data = [zero_sale]
+        response = self.client.get("/products/" + PRODUCT_ID)
+        self.assertIn("0원", response.get_data(as_text=True))
+
+        self.options_query.execute.return_value.data = [
+            {"size": "S", "stock": 0}, {"size": "M", "stock": 3},
+        ]
+        response = self.client.get("/products/{}/sizes?color=검정".format(PRODUCT_ID))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["sizes"], [
+            {"size": "S", "stock": 0}, {"size": "M", "stock": 3},
+        ])
+        self.options_table.select.assert_called_with("size,stock")
+        self.options_query.eq.assert_any_call("color", "검정")
+
+    def test_adding_selected_option_preserves_variant_and_enforces_stock(self):
+        self.options_query.execute.return_value.data = [
+            {"size": "S", "stock": 0}, {"size": "M", "stock": 2},
+        ]
+        payload = {"product_id": PRODUCT_ID, "color": "검정", "size": "M", "quantity": "2"}
+        self.assertEqual(self.client.post("/cart/add", data=payload).status_code, 303)
+        html = self.client.get("/cart").get_data(as_text=True)
+        self.assertIn("검정 · M", html)
+        self.assertIn("39,800원", html)
+        payload["quantity"] = "3"
+        self.assertEqual(self.client.post("/cart/add", data=payload).status_code, 400)
+        payload["size"] = "S"
+        payload["quantity"] = "1"
+        self.assertEqual(self.client.post("/cart/add", data=payload).status_code, 400)
+
+    def test_product_detail_not_found_and_invalid_product_id(self):
+        self.assertEqual(self.client.get("/products/not-a-uuid").status_code, 404)
+        self.query.execute.return_value.data = []
+        self.assertEqual(self.client.get("/products/" + PRODUCT_ID).status_code, 404)
 
     def test_home_connection_error_logs_and_displays_empty_list(self):
         self.query.execute.side_effect = ConnectError("connection failed")

@@ -228,7 +228,11 @@ class ShopTest(unittest.TestCase):
         html = response.get_data(as_text=True)
         self.assertIn("검정 · M", html)
         self.assertIn("43,800원", html)
-        self.assertIn('value="00000000-0000-4000-8000-000000000021"', html)
+        self.assertIn('data-delete-url="/cart/{}"'.format(CART_ID), html)
+        self.assertIn("이 상품을 장바구니에서 삭제하시겠습니까?", html)
+        self.assertIn('data-bs-toggle="modal"', html)
+        self.assertIn("장바구니가 비어 있습니다", html)
+        self.assertIn("쇼핑 계속하기", html)
         self.assertIn('action="/cart/{}"'.format(CART_ID), html)
         self.assertIn('name="quantity" type="number" min="1"', html)
         self.user_cart_query.eq.assert_any_call("profile_id", "user-1")
@@ -518,7 +522,7 @@ class ShopTest(unittest.TestCase):
         response = self.client.post("/checkout")
         self.assertIn("39,800원", response.get_data(as_text=True))
         self.assertIn("실제 결제는 진행되지 않았습니다", response.get_data(as_text=True))
-        self.assertIn("장바구니가 비어 있어요", self.client.get("/cart").get_data(as_text=True))
+        self.assertIn("장바구니가 비어 있습니다", self.client.get("/cart").get_data(as_text=True))
         self.query.in_.assert_any_call("id", [PRODUCT_ID])
 
     def test_invalid_product_and_empty_checkout(self):
@@ -540,7 +544,7 @@ class ShopTest(unittest.TestCase):
         self.assertEqual(self.client.post("/checkout").status_code, 400)
         response = self.client.post("/cart/remove", data={"product_id": PRODUCT_ID})
         self.assertEqual(response.status_code, 303)
-        self.assertIn("장바구니가 비어 있어요", self.client.get("/cart").get_data(as_text=True))
+        self.assertIn("장바구니가 비어 있습니다", self.client.get("/cart").get_data(as_text=True))
 
     def test_checkout_connection_failure_preserves_cart(self):
         with self.client.session_transaction() as session:

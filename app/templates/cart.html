@@ -7,7 +7,9 @@
   {% if items %}
     <div class="cart-list">
       {% for item in items %}
-      <div class="cart-row">
+      <div class="cart-row" data-quantity="{{ item.quantity }}"
+           data-subtotal="{{ item.product.price * item.quantity if item.available else 0 }}"
+           data-available="{{ '1' if item.available else '0' }}">
         {% if item.available %}
         <div>
           <strong>{{ item.product.name }}</strong>
@@ -29,26 +31,57 @@
         {% else %}
         <div><strong>판매 중지된 상품</strong><p class="text-secondary mb-0">주문하려면 삭제해 주세요.</p></div>
         {% endif %}
+        {% if session.get('user_id') %}
+        <button class="btn btn-outline-dark btn-sm" type="button" data-bs-toggle="modal"
+                data-bs-target="#delete-cart-modal"
+                data-delete-url="{{ url_for('shop.delete_cart_item', cart_id=item.id) }}">삭제</button>
+        {% else %}
         <form method="post" action="{{ url_for('shop.remove_from_cart') }}">
-          <input type="hidden" name="{{ 'cart_id' if session.get('user_id') else 'product_id' }}" value="{{ item.id }}">
+          <input type="hidden" name="product_id" value="{{ item.id }}">
           <button class="btn btn-outline-dark btn-sm" type="submit">삭제</button>
         </form>
+        {% endif %}
       </div>
       {% endfor %}
     </div>
     <div class="cart-summary">
-      <div class="d-flex justify-content-between mb-3"><span>상품 금액</span><strong>{{ "{:,}".format(total) }}원</strong></div>
+      <div class="d-flex justify-content-between mb-3"><span>상품 금액</span><strong class="cart-total">{{ "{:,}".format(total) }}원</strong></div>
       <div class="d-flex justify-content-between mb-3"><span>배송비</span><span>무료</span></div>
-      <div class="d-flex justify-content-between summary-total"><strong>총 결제 금액</strong><strong>{{ "{:,}".format(total) }}원</strong></div>
+      <div class="d-flex justify-content-between summary-total"><strong>총 결제 금액</strong><strong class="cart-total">{{ "{:,}".format(total) }}원</strong></div>
       <form method="post" action="{{ url_for('shop.checkout') }}">
-        <button class="btn btn-dark w-100 mt-4 py-3" type="submit" {% if has_unavailable %}disabled{% endif %}>데모 주문하기</button>
+        <button class="btn btn-dark w-100 mt-4 py-3" id="checkout-button" type="submit" {% if has_unavailable %}disabled{% endif %}>데모 주문하기</button>
       </form>
       <p class="demo-note mb-0">실제 결제는 진행되지 않습니다.</p>
     </div>
-  {% else %}
-    <div class="empty-state"><h2>장바구니가 비어 있어요</h2><p>마음에 드는 상품을 담아보세요.</p><a class="btn btn-dark px-4 py-3" href="{{ url_for('shop.index') }}">상품 둘러보기</a></div>
   {% endif %}
+  <div class="empty-state {% if items %}d-none{% endif %}" id="cart-empty" aria-live="polite">
+    <h2>장바구니가 비어 있습니다</h2>
+    <p>마음에 드는 상품을 담아보세요.</p>
+    <a class="btn btn-dark px-4 py-3" href="{{ url_for('shop.index') }}">쇼핑 계속하기</a>
+  </div>
 </section>
+{% if session.get('user_id') and items %}
+<div class="modal fade" id="delete-cart-modal" tabindex="-1" aria-labelledby="delete-cart-title" aria-hidden="true"
+     data-bs-backdrop="static" data-bs-keyboard="false">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title fs-5" id="delete-cart-title">장바구니 상품 삭제</h2>
+        <button class="btn-close" type="button" data-bs-dismiss="modal" aria-label="닫기"></button>
+      </div>
+      <div class="modal-body">
+        <p class="mb-0">이 상품을 장바구니에서 삭제하시겠습니까?</p>
+        <p class="text-danger small mt-2 mb-0" id="delete-cart-error" role="alert"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline-secondary" type="button" data-bs-dismiss="modal">취소</button>
+        <button class="btn btn-dark" id="delete-cart-confirm" type="button">삭제</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js"></script>
+{% endif %}
 {% if session.get('user_id') %}
 <script>
   document.querySelectorAll(".cart-quantity-form").forEach((form) => {
@@ -77,6 +110,56 @@
       }
     });
   });
+
+  const deleteModal = document.getElementById("delete-cart-modal");
+  if (deleteModal) {
+    const deleteError = document.getElementById("delete-cart-error");
+    const deleteConfirm = document.getElementById("delete-cart-confirm");
+    const dismissButtons = deleteModal.querySelectorAll('[data-bs-dismiss="modal"]');
+    let selectedButton;
+
+    deleteModal.addEventListener("show.bs.modal", (event) => {
+      selectedButton = event.relatedTarget;
+      deleteError.textContent = "";
+    });
+
+    deleteConfirm.addEventListener("click", async () => {
+      const row = selectedButton.closest(".cart-row");
+      deleteConfirm.disabled = true;
+      dismissButtons.forEach((button) => { button.disabled = true; });
+      deleteError.textContent = "";
+      try {
+        const response = await fetch(selectedButton.dataset.deleteUrl, {method: "DELETE"});
+        if (response.redirected) {
+          window.location.assign(response.url);
+          return;
+        }
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.message || "상품을 삭제하지 못했습니다.");
+        row.remove();
+        const rows = [...document.querySelectorAll(".cart-list .cart-row")];
+        const total = rows.reduce((sum, item) => sum + Number(item.dataset.subtotal), 0);
+        document.querySelectorAll(".cart-total").forEach((element) => {
+          element.textContent = `${new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 20}).format(total)}원`;
+        });
+        const count = document.querySelector(".cart-count");
+        if (count) count.textContent = rows.reduce((sum, item) => sum + Number(item.dataset.quantity), 0);
+        document.getElementById("checkout-button").disabled =
+          rows.some((item) => item.dataset.available === "0");
+        if (rows.length === 0) {
+          document.querySelector(".cart-list").classList.add("d-none");
+          document.querySelector(".cart-summary").classList.add("d-none");
+          document.getElementById("cart-empty").classList.remove("d-none");
+        }
+        bootstrap.Modal.getOrCreateInstance(deleteModal).hide();
+      } catch (exception) {
+        deleteError.textContent = exception.message || "상품을 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+      } finally {
+        deleteConfirm.disabled = false;
+        dismissButtons.forEach((button) => { button.disabled = false; });
+      }
+    });
+  }
 </script>
 {% endif %}
 {% endblock %}

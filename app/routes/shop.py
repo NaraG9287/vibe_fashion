@@ -402,19 +402,43 @@ def update_cart_quantity(cart_id):
     return jsonify({"success": True, "subtotal": subtotal})
 
 
+def delete_user_cart_item(cart_id):
+    return (
+        g.supabase.table("carts")
+        .delete()
+        .eq("profile_id", session["user_id"])
+        .eq("id", cart_id)
+        .execute()
+        .data
+    )
+
+
+@shop.delete("/cart/<cart_id>")
+def delete_cart_item(cart_id):
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login"), code=303)
+    try:
+        cart_id = str(UUID(cart_id))
+    except ValueError:
+        return jsonify({"success": False, "message": "장바구니 상품을 찾을 수 없습니다."}), 404
+    try:
+        deleted = delete_user_cart_item(cart_id)
+    except (APIError, HTTPError, InvalidURL, SupabaseException) as exc:
+        current_app.logger.error("장바구니 삭제 실패 (오류 유형: %s)", type(exc).__name__)
+        return jsonify({
+            "success": False, "message": "장바구니에서 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        }), 503
+    if not deleted:
+        return jsonify({"success": False, "message": "장바구니 상품을 찾을 수 없습니다."}), 404
+    return jsonify({"success": True})
+
+
 @shop.post("/cart/remove")
 def remove_from_cart():
     if session.get("user_id"):
         cart_id = product_id_from(request.form.get("cart_id"), status=400)
         try:
-            deleted = (
-                g.supabase.table("carts")
-                .delete()
-                .eq("profile_id", session["user_id"])
-                .eq("id", cart_id)
-                .execute()
-                .data
-            )
+            deleted = delete_user_cart_item(cart_id)
         except (APIError, HTTPError, InvalidURL, SupabaseException) as exc:
             current_app.logger.error("장바구니 삭제 실패 (오류 유형: %s)", type(exc).__name__)
             abort(503, description="장바구니에서 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.")

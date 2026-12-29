@@ -29,11 +29,15 @@ python run.py
 
 Microsoft 로그인도 Supabase Auth를 사용합니다. Microsoft Entra 앱 등록에서 원하는 계정 유형을 선택하고 웹 Redirect URI에 `https://<프로젝트 참조>.supabase.co/auth/v1/callback`을 등록하세요. Supabase Auth의 Azure(Microsoft) 제공자를 활성화하고 앱의 Client ID와 Client Secret **값**을 설정하세요. 비밀키는 Flask 코드나 브라우저에 넣지 않습니다. Supabase Redirect URLs에는 카카오와 공통으로 앱의 `/auth/callback`을 등록하세요. 개인 계정 전용 앱은 Supabase Azure Tenant URL을 `https://login.microsoftonline.com/consumers`로 설정해야 합니다. 이메일 검증과 계정 유형별 자세한 설정은 [Supabase 안내](https://supabase.com/docs/guides/auth/social-sign-in/auth-azure)를 참조하세요.
 
-`GET /auth/logout`은 Supabase 기본 설정에 따라 모든 기기의 세션을 로그아웃합니다. 주소를 열거나 링크 미리보기가 요청해도 로그아웃될 수 있으므로 일반 화면의 로그아웃 버튼은 기존처럼 현재 세션만 종료하는 POST를 사용합니다.
+`GET /auth/logout`은 Supabase 기본 설정에 따라 모든 기기의 세션을 로그아웃합니다. 주소를 열거나 링크 미리보기가 요청해도 로그아웃될 수 있으므로 일반 화면의 로그아웃 버튼은 현재 세션만 종료하는 POST를 사용합니다. 두 방식 모두 로컬 서버 세션을 삭제하고 로그인 화면으로 이동합니다.
 
 Azure App Service에서는 Configuration의 애플리케이션 설정에 `SITE_URL`을 배포된 HTTPS 주소로 지정하고, Supabase Site URL과 Redirect URLs에도 같은 호스트의 인증 경로를 등록하세요. Supabase Auth의 SMTP 설정에는 실제 메일 제공자가 안내한 SMTP 호스트와 인증 정보를 입력해야 합니다. 예시용 `smtp.host.com`은 실제 SMTP 서버 주소가 아닙니다.
 
 Flask 세션에는 Supabase 토큰이 포함되므로, `SESSION_FILE_DIR`을 소스 코드 폴더 밖의 접근 제한된 저장소로 지정하세요. 로컬 기본값은 사용자 홈 폴더의 `.vibe_fashion/sessions`이며 Azure App Service에서는 지속 저장소 아래 경로(예: `/home/vibe_fashion/sessions`)를 설정해야 합니다. 파일시스템 세션은 인스턴스 간 공유되지 않으므로 여러 인스턴스로 확장하기 전에 공유 세션 저장소로의 전환을 검토하세요.
+
+로그인 토큰과 만료 시간은 서버 세션에만 저장하며 브라우저에는 HttpOnly, SameSite=Lax 세션 식별자 쿠키만 전달합니다. `SITE_URL`이 HTTPS이면 Secure도 적용됩니다. 인증된 요청에는 사용자 JWT와 publishable key를 사용하는 독립적인 Supabase 클라이언트를 준비하고, 만료가 임박하면 refresh token을 갱신합니다. 갱신에 실패하면 서버 세션을 삭제하고 재로그인을 안내합니다. 파일 저장소에는 토큰이 암호화되지 않은 채 저장되므로 운영체제의 접근 권한과 백업을 보호하세요. 특히 Windows에서는 세션 디렉터리와 파일의 ACL을 앱 실행 계정으로 제한해야 합니다.
+
+사용자 소유 `profiles`, `carts`, `orders`, `refunds` 테이블을 추가할 때는 요청별 `g.supabase`와 각 테이블의 RLS 정책을 사용해야 합니다. 현재 장바구니와 주문은 Supabase 사용자 테이블이 아닌 서버 세션 기반 데모이며, 해당 테이블이나 RLS 정책은 이 프로젝트에서 생성하지 않습니다.
 
 쇼핑몰을 실행할 때는 `tests/test_shop.py`가 아니라 `run.py`를 실행하세요. 테스트 파일은 아래 테스트 명령으로 실행합니다.
 

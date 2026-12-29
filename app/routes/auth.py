@@ -1,12 +1,14 @@
 """이메일 기반 인증 라우트."""
 
 import os
+import time
 from functools import wraps
 from typing import Callable, Literal, TypeVar
 
-from flask import Blueprint, current_app, redirect, render_template, request, session, url_for
+from flask import Blueprint, current_app, g, redirect, render_template, request, session, url_for
 from httpx import HTTPError, InvalidURL
 from supabase import ClientOptions, create_client
+from supabase._sync.client import SupabaseException
 from supabase_auth._sync.storage import SyncMemoryStorage
 from supabase_auth.errors import AuthError
 
@@ -21,6 +23,7 @@ MESSAGES = {
     "invalid_confirmation_link": "인증 링크가 올바르지 않거나 만료되었습니다.",
     "invalid_reset_link": "비밀번호 재설정 링크가 올바르지 않거나 만료되었습니다. 재설정 메일을 다시 요청해 주세요.",
     "login_required": "로그인이 필요합니다.",
+    "session_expired": "로그인 세션이 만료되었습니다. 다시 로그인해 주세요.",
     "missing_fields": "이메일과 비밀번호를 모두 입력해 주세요.",
     "email_required": "이메일 주소를 입력해 주세요.",
     "password_required": "새 비밀번호를 입력해 주세요.",
@@ -32,7 +35,8 @@ MESSAGES = {
     "microsoft_login_success": "Microsoft 로그인 성공",
     "microsoft_login_failed": "Microsoft 로그인에 실패했습니다. 다시 시도해 주세요.",
     "callback_failed": "소셜 로그인에 실패했습니다. 다시 시도해 주세요.",
-    "logout_success": "로그아웃되었습니다.",
+    "logout_success": "로그아웃되었습니다. 다시 이용하려면 로그인해 주세요.",
+    "logout_failed": "서버 로그아웃을 완료하지 못했습니다. 다시 로그인해 주세요.",
     "reset_failed": "비밀번호를 변경하지 못했습니다. 재설정 링크를 다시 요청해 주세요.",
     "signup_failed": "회원가입 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.",
     "signup_server_error": "Supabase 인증 서버에서 내부 오류(HTTP 500)가 발생했습니다. 프로젝트의 Auth/Postgres 로그를 확인해 주세요.",
@@ -127,16 +131,64 @@ def _store_login(response, login_method: str) -> bool:
     user_id = getattr(user, "id", None)
     access_token = getattr(auth_session, "access_token", None)
     refresh_token = getattr(auth_session, "refresh_token", None)
-    if not user_id or not access_token or not refresh_token:
+    expires_at = getattr(auth_session, "expires_at", None)
+    if not user_id or not access_token or not refresh_token or not isinstance(expires_at, (int, float)):
         return False
-    session.clear()
     current_app.session_interface.regenerate(session)
+    session.clear()
     session["user_id"] = str(user_id)
     session["email"] = getattr(user, "email", None)
     session["login_method"] = login_method
     session["access_token"] = access_token
     session["refresh_token"] = refresh_token
+    session["expires_at"] = expires_at
     return True
+
+
+@auth.before_app_request
+def prepare_user_client():
+    if not session.get("user_id") or request.endpoint in {
+        "auth.login", "auth.logout", "auth.callback", "auth.kakao_login",
+        "auth.microsoft_login", "auth.signup", "auth.signup_complete",
+        "auth.confirm_email", "auth.forgot_password", "auth.reset_password", "static",
+    }:
+        return None
+
+    access_token = session.get("access_token")
+    refresh_token = session.get("refresh_token")
+    expires_at = session.get("expires_at")
+    try:
+        if not access_token or not refresh_token:
+            raise ValueError("세션 토큰이 없습니다.")
+        if not isinstance(expires_at, (int, float)) or expires_at <= time.time() + 30:
+            response = _client().auth.refresh_session(refresh_token)
+            refreshed = getattr(response, "session", None)
+            user = getattr(response, "user", None)
+            access_token = getattr(refreshed, "access_token", None)
+            new_refresh_token = getattr(refreshed, "refresh_token", None)
+            expires_at = getattr(refreshed, "expires_at", None)
+            if (
+                str(getattr(user, "id", "")) != session["user_id"]
+                or not access_token
+                or not new_refresh_token
+                or not isinstance(expires_at, (int, float))
+                or expires_at <= time.time()
+            ):
+                raise ValueError("갱신된 세션 정보가 올바르지 않습니다.")
+            session["access_token"] = access_token
+            session["refresh_token"] = new_refresh_token
+            session["expires_at"] = expires_at
+        g.supabase = _client(ClientOptions(
+            headers={"Authorization": f"Bearer {access_token}"},
+            auto_refresh_token=False,
+            persist_session=False,
+            storage=SyncMemoryStorage(),
+        ))
+    except (AuthError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        _log_auth_error(exc, "사용자 세션 확인")
+        session.clear()
+        return redirect(url_for("auth.login", error="session_expired"), code=303)
+    return None
 
 
 @auth.route("/auth/login", methods=["GET", "POST"])
@@ -257,12 +309,9 @@ def logout():
                 supabase.auth.sign_out()
             else:
                 supabase.auth.sign_out({"scope": "local"})
-        except (AuthError, HTTPError, InvalidURL, ValueError) as exc:
+        except (AuthError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
             _log_auth_error(exc, "로그아웃")
-            return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
-
-    if request.method == "GET":
-        return redirect(url_for("shop.index"), code=303)
+            return redirect(url_for("auth.login", error="logout_failed"), code=303)
 
     return redirect(
         url_for("auth.login", success="logout_success"), code=303

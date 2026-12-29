@@ -1,9 +1,12 @@
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
+from flask import g
 from supabase import create_client
 from supabase_auth.errors import AuthApiError
 
@@ -27,7 +30,12 @@ class AuthTest(unittest.TestCase):
         self.supabase = self.create_client.return_value
         app = create_app()
         app.config.update(TESTING=True, SECRET_KEY="test-key")
+        @app.get("/test-user-data")
+        def test_user_data():
+            return {"data": g.supabase.table("profiles").select("*").execute().data}
+
         self.client = app.test_client()
+        self.app = app
 
     @staticmethod
     def auth_response():
@@ -36,6 +44,7 @@ class AuthTest(unittest.TestCase):
             session=SimpleNamespace(
                 access_token="access-token",
                 refresh_token="refresh-token",
+                expires_at=int(time.time()) + 3600,
             ),
         )
 
@@ -136,6 +145,9 @@ class AuthTest(unittest.TestCase):
         cookie = response.headers["Set-Cookie"]
         self.assertNotIn("access-token", cookie)
         self.assertNotIn("refresh-token", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertIn("Secure", cookie)
         with self.client.session_transaction() as flask_session:
             self.assertEqual(flask_session["user_id"], "user-1")
             self.assertEqual(flask_session["login_method"], "email")
@@ -248,7 +260,7 @@ class AuthTest(unittest.TestCase):
         self.assertLess(page.index('aria-label="로그인 수단">Microsoft 로그인'), page.index("로그아웃"))
         self.assertNotIn("Microsoft 로그인 성공", self.client.get("/mypage").get_data(as_text=True))
 
-    def test_get_logout_revokes_supabase_session_and_redirects_home(self):
+    def test_get_logout_revokes_supabase_session_and_redirects_to_login(self):
         with self.client.session_transaction() as flask_session:
             flask_session["user_id"] = "user-1"
             flask_session["email"] = "member@example.com"
@@ -256,7 +268,7 @@ class AuthTest(unittest.TestCase):
             flask_session["refresh_token"] = "refresh-token"
         response = self.client.get("/auth/logout")
         self.assertEqual(response.status_code, 303)
-        self.assertEqual(response.location, "/")
+        self.assertEqual(response.location, "/auth/login?success=logout_success")
         self.supabase.auth.set_session.assert_called_once_with("access-token", "refresh-token")
         self.supabase.auth.sign_out.assert_called_once_with()
         with self.client.session_transaction() as flask_session:
@@ -272,7 +284,7 @@ class AuthTest(unittest.TestCase):
         self.supabase.auth.sign_out.side_effect = AuthApiError("failed", 500, "unexpected_failure")
         with self.assertLogs("app", level="ERROR"):
             response = self.client.get("/auth/logout")
-        self.assertEqual(response.location, "/auth/login?error=auth_unavailable")
+        self.assertEqual(response.location, "/auth/login?error=logout_failed")
         with self.client.session_transaction() as flask_session:
             self.assertNotIn("user_id", flask_session)
 
@@ -292,6 +304,8 @@ class AuthTest(unittest.TestCase):
             flask_session["user_id"] = "user-1"
             flask_session["access_token"] = "access-token"
             flask_session["refresh_token"] = "refresh-token"
+            flask_session["expires_at"] = time.time() + 3600
+        old_cookie = self.client.get_cookie("session").value
 
         mypage = self.client.get("/mypage")
         self.assertIn('action="/auth/logout"', mypage.get_data(as_text=True))
@@ -313,6 +327,9 @@ class AuthTest(unittest.TestCase):
             self.assertNotIn("login_method", flask_session)
             self.assertNotIn("access_token", flask_session)
             self.assertNotIn("refresh_token", flask_session)
+        replay_client = self.app.test_client()
+        replay_client.set_cookie("session", old_cookie)
+        self.assertIn("error=login_required", replay_client.get("/mypage").location)
         self.assertEqual(self.client.get("/mypage").status_code, 302)
         login_page = self.client.get(response.location).get_data(as_text=True)
         self.assertIn("로그아웃되었습니다", login_page)
@@ -365,6 +382,87 @@ class AuthTest(unittest.TestCase):
         response = self.client.get("/mypage")
         self.assertEqual(response.status_code, 302)
         self.assertIn("/auth/login?error=login_required", response.location)
+
+    def test_expired_session_refreshes_and_updates_server_storage(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="old-access",
+                                 refresh_token="old-refresh", expires_at=1)
+        refreshed = self.auth_response()
+        self.supabase.auth.refresh_session.return_value = refreshed
+        response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 200)
+        self.supabase.auth.refresh_session.assert_called_once_with("old-refresh")
+        with self.client.session_transaction() as flask_session:
+            self.assertEqual(flask_session["access_token"], "access-token")
+            self.assertEqual(flask_session["refresh_token"], "refresh-token")
+            self.assertEqual(flask_session["expires_at"], refreshed.session.expires_at)
+        options = self.create_client.call_args.kwargs["options"]
+        self.assertEqual(options.headers["Authorization"], "Bearer access-token")
+
+    def test_failed_or_wrong_user_refresh_clears_session(self):
+        for result in (AuthApiError("secret-token", 400, "invalid_grant"), self.auth_response()):
+            with self.subTest(result=type(result).__name__):
+                with self.client.session_transaction() as flask_session:
+                    flask_session.update(user_id="different-user", access_token="old-access",
+                                         refresh_token="old-refresh", expires_at=1)
+                self.supabase.auth.refresh_session.reset_mock(side_effect=True, return_value=True)
+                if isinstance(result, Exception):
+                    self.supabase.auth.refresh_session.side_effect = result
+                else:
+                    self.supabase.auth.refresh_session.return_value = result
+                with self.assertLogs("app", level="ERROR") as logs:
+                    response = self.client.get("/mypage")
+                self.assertIn("error=session_expired", response.location)
+                self.assertNotIn("secret-token", "\n".join(logs.output))
+                with self.client.session_transaction() as flask_session:
+                    self.assertNotIn("user_id", flask_session)
+                    self.assertNotIn("refresh_token", flask_session)
+                self.assertIn("다시 로그인해 주세요", self.client.get(response.location).get_data(as_text=True))
+
+    def test_missing_refresh_token_clears_session_without_fallback(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="old-access", expires_at=1)
+        with self.assertLogs("app", level="ERROR"):
+            response = self.client.get("/mypage")
+        self.assertIn("error=session_expired", response.location)
+        self.create_client.assert_not_called()
+        with self.client.session_transaction() as flask_session:
+            self.assertNotIn("access_token", flask_session)
+
+    def test_user_clients_send_isolated_jwt_and_publishable_key(self):
+        headers = []
+
+        def respond(request):
+            headers.append((request.headers["authorization"], request.headers["apikey"]))
+            return httpx.Response(200, json=[])
+
+        def real_client(url, key, options=None):
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        other_client = self.app.test_client()
+        for client, user, token in (
+            (self.client, "user-1", "jwt-1"), (other_client, "user-2", "jwt-2")
+        ):
+            with client.session_transaction() as flask_session:
+                flask_session.update(user_id=user, access_token=token,
+                                     refresh_token="refresh", expires_at=time.time() + 3600)
+        with patch("app.routes.auth.create_client", side_effect=real_client):
+            for client in (self.client, other_client, self.client):
+                self.assertEqual(client.get("/test-user-data").status_code, 200)
+        self.assertEqual(headers, [
+            ("Bearer jwt-1", "test-key"), ("Bearer jwt-2", "test-key"),
+            ("Bearer jwt-1", "test-key"),
+        ])
+
+    def test_login_rotates_existing_session_identifier(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session["cart"] = {"product": 1}
+            old_sid = flask_session.sid
+        self.supabase.auth.sign_in_with_password.return_value = self.auth_response()
+        self.client.post("/auth/login", data={"email": "member@example.com", "password": "password"})
+        with self.client.session_transaction() as flask_session:
+            self.assertNotEqual(flask_session.sid, old_sid)
 
 
 if __name__ == "__main__":

@@ -291,6 +291,26 @@ class ShopTest(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertFalse(response.json["success"])
 
+    def test_cart_delete_sends_user_jwt_and_owner_filter_to_supabase(self):
+        self.login_test_user()
+
+        def respond(request):
+            self.assertEqual(request.method, "DELETE")
+            self.assertTrue(request.url.path.endswith("/carts"))
+            self.assertEqual(request.headers["authorization"], "Bearer user-access-token")
+            self.assertEqual(request.url.params["id"], "eq." + CART_ID)
+            self.assertEqual(request.url.params["profile_id"], "eq.user-1")
+            return httpx.Response(200, json=[{"id": CART_ID}])
+
+        def real_client(url, key, options=None):
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        with patch("app.routes.auth.create_client", side_effect=real_client):
+            response = self.client.delete("/cart/" + CART_ID)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {"success": True})
+
     def test_authenticated_checkout_deletes_only_displayed_cart_rows(self):
         self.login_test_user()
         cart_id = "00000000-0000-4000-8000-000000000021"
@@ -540,7 +560,10 @@ class ShopTest(unittest.TestCase):
         with self.client.session_transaction() as session:
             session["cart"] = {PRODUCT_ID: 1}
         self.query.execute.return_value.data = []
-        self.assertIn("판매 중지된 상품", self.client.get("/cart").get_data(as_text=True))
+        html = self.client.get("/cart").get_data(as_text=True)
+        self.assertIn("판매 중지된 상품", html)
+        self.assertIn('data-legacy-id="{}"'.format(PRODUCT_ID), html)
+        self.assertIn("이 상품을 장바구니에서 삭제하시겠습니까?", html)
         self.assertEqual(self.client.post("/checkout").status_code, 400)
         response = self.client.post("/cart/remove", data={"product_id": PRODUCT_ID})
         self.assertEqual(response.status_code, 303)

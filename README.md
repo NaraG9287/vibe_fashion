@@ -37,13 +37,21 @@ Flask 세션에는 Supabase 토큰이 포함되므로, `SESSION_FILE_DIR`을 소
 
 로그인 토큰과 만료 시간은 서버 세션에만 저장하며 브라우저에는 HttpOnly, SameSite=Lax 세션 식별자 쿠키만 전달합니다. `SITE_URL`이 HTTPS이면 Secure도 적용됩니다. 인증된 요청에는 사용자 JWT와 publishable key를 사용하는 독립적인 Supabase 클라이언트를 준비하고, 만료가 임박하면 refresh token을 갱신합니다. 갱신에 실패하면 서버 세션을 삭제하고 재로그인을 안내합니다. 파일 저장소에는 토큰이 암호화되지 않은 채 저장되므로 운영체제의 접근 권한과 백업을 보호하세요. 특히 Windows에서는 세션 디렉터리와 파일의 ACL을 앱 실행 계정으로 제한해야 합니다.
 
-마이페이지는 요청별 `g.supabase`로 로그인 사용자의 `profiles` 행을 조회하므로 해당 사용자의 조회를 허용하는 RLS 정책이 필요합니다. 이름·전화번호 수정 폼은 표시만 하며 저장 기능은 아직 없습니다. 주문·환불 탭도 안내 문구만 표시합니다. 로그인 사용자의 장바구니 추가·조회·삭제는 사용자 JWT로 `carts` 테이블을 사용합니다. `profile_id`, `product_id`, `option_id`, `quantity` 컬럼과 `(profile_id, option_id)` 고유 제약 조건, 사용자별 SELECT·INSERT·UPDATE·DELETE RLS 정책이 필요합니다. `POST /order/create`는 사용자 JWT로 본인 장바구니의 현재 상품·옵션을 확인한 뒤 `orders`와 `order_items`에 주문 및 가격 스냅샷을 저장합니다. 주문은 `pending`, 주문 금액은 기본값 0으로 생성되며 실제 결제는 처리하지 않습니다. 배송 메모는 `orders.shipping_memo`에 저장합니다. 사용자별 주문 INSERT RLS 정책, 본인 주문에 연결된 주문 항목 INSERT RLS 정책, 두 테이블의 컬럼 INSERT 권한이 필요합니다. 주문 항목 저장에 실패하면 본인의 항목 없는 `pending` 주문만 삭제합니다. `shipping_memo` 컬럼과 INSERT 권한, 빈 주문 삭제 권한·정책은 [마이그레이션](./supabase/migrations/)에서 추가하며, 나머지 테이블과 RLS 정책은 이 저장소에서 생성하지 않습니다.
+마이페이지는 요청별 `g.supabase`로 로그인 사용자의 `profiles` 행을 조회하므로 해당 사용자의 조회를 허용하는 RLS 정책이 필요합니다. 이름·전화번호 수정 폼은 표시만 하며 저장 기능은 아직 없습니다. 주문·환불 탭도 안내 문구만 표시합니다. 로그인 사용자의 장바구니 추가·조회·삭제는 사용자 JWT로 `carts` 테이블을 사용합니다. `profile_id`, `product_id`, `option_id`, `quantity` 컬럼과 `(profile_id, option_id)` 고유 제약 조건, 사용자별 SELECT·INSERT·UPDATE·DELETE RLS 정책이 필요합니다. `POST /order/create`는 사용자 JWT로 본인 장바구니의 현재 상품·옵션을 확인한 뒤 `orders`와 `order_items`에 주문 및 가격 스냅샷을 저장합니다. 주문은 `pending`, 주문 금액은 기본값 0으로 생성됩니다(더미 결제는 아래 참고). 배송 메모는 `orders.shipping_memo`에 저장합니다. 사용자별 주문 INSERT RLS 정책, 본인 주문에 연결된 주문 항목 INSERT RLS 정책, 두 테이블의 컬럼 INSERT 권한이 필요합니다. 주문 항목 저장에 실패하면 본인의 항목 없는 `pending` 주문만 삭제합니다. `shipping_memo` 컬럼과 INSERT 권한, 빈 주문 삭제 권한·정책은 [마이그레이션](./supabase/migrations/)에서 추가하며, 나머지 테이블과 RLS 정책은 이 저장소에서 생성하지 않습니다.
 
 로그인 사용자는 장바구니에서 수량을 변경할 수 있습니다. `PATCH /cart/<cart_id>`에 정수 `quantity`를 JSON으로 전달하면 현재 상품 판매가와 옵션 추가금을 반영한 `subtotal`을 반환합니다. 재고가 부족하면 변경하지 않고 오류를 반환합니다.
 
 로그인 사용자는 장바구니에서 삭제를 확인하면 `DELETE /cart/<cart_id>`를 통해 본인 항목을 삭제할 수 있습니다. 삭제 후에는 페이지를 새로고침하지 않고 남은 상품 금액과 수량을 갱신합니다.
 
 장바구니의 상품 금액이 50,000원 미만이면 배송비 3,000원이 추가되며, 50,000원 이상이면 무료입니다. 품절되었거나 재고가 부족한 상품은 주문할 수 없습니다. `/order/checkout`에서 주문 상품과 금액을 확인하고 배송 정보를 입력한 뒤 `POST /order/create`로 주문을 생성합니다.
+
+### 테스트용 더미 결제
+
+`APP_ENV=test`일 때만 더미 결제가 실행됩니다. 설정하지 않으면 `POST /order/create`는 `pending` 주문만 만들고, `POST /checkout`은 403을 반환합니다. 운영 환경에는 설정하지 마세요. 결제에는 서버 전용 `SUPABASE_SECRET_KEY`도 필요합니다.
+
+주문 생성 후 사용자 JWT로 주문·상세·현재 가격·수량·재고를 다시 검증합니다. 이어서 조건부 재고 차감(secret key) → 주문 금액·배송비 저장(secret key) → 장바구니 삭제(사용자 JWT) → `paid` 저장(secret key) 순으로 처리하고 `/order/complete/<order_id>`로 이동합니다. `total_amount`는 배송비를 포함한 최종 금액입니다.
+
+흐름 시연용이며 RPC나 단일 DB 트랜잭션을 사용하지 않습니다. 중간에 실패해도 앞선 변경은 롤백되지 않으므로, 서버 로그의 주문 ID와 실패 단계를 보고 직접 확인해야 합니다. 동시 요청에 대한 완전한 보호도 없습니다.
 
 이메일 인증 수단이 연결된 사용자는 마이페이지에서 현재 비밀번호를 확인한 후 새 비밀번호로 변경할 수 있습니다. 기존 로그인 세션에 인증 수단 정보가 없다면 다시 로그인해야 합니다. 비밀번호 조건은 회원가입과 동일하게 Supabase Auth 설정을 따릅니다. 변경은 사용자 인증 세션으로 처리하며 관리자 키를 사용하지 않습니다.
 

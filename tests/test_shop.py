@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 from httpx import ConnectError
-from supabase import create_client
+from supabase import ClientOptions, create_client
 
 from app import create_app
 
@@ -41,6 +41,8 @@ class ShopTest(unittest.TestCase):
         self.env = patch.dict("os.environ", {
             "SUPABASE_URL": "https://example.supabase.co",
             "SUPABASE_PUBLISHABLE_KEY": "test-key",
+            "SUPABASE_SECRET_KEY": "test-secret-key",
+            "APP_ENV": "test",
         })
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -371,14 +373,17 @@ class ShopTest(unittest.TestCase):
         self.login_test_user()
         self.user_cart_query.execute.return_value.data = [cart_row()]
 
-        response = self.client.post("/order/create", json={
-            "recipient_name": "받는 사람",
-            "recipient_phone": "010-1234-5678",
-            "shipping_address": "서울시 강남구",
-            "memo": "문 앞에 놓아 주세요",
-        })
+        with patch.dict("os.environ", {"APP_ENV": "production"}):
+            response = self.client.post("/order/create", json={
+                "recipient_name": "받는 사람",
+                "recipient_phone": "010-1234-5678",
+                "shipping_address": "서울시 강남구",
+                "memo": "문 앞에 놓아 주세요",
+            })
+            self.assertEqual(self.client.post("/checkout").status_code, 403)
 
         self.assertEqual(response.status_code, 201)
+        self.create_client.assert_not_called()
         self.assertTrue(response.json["success"])
         self.assertRegex(response.json["order_number"], r"^VF-[0-9A-F]{32}$")
         self.orders_table.insert.assert_called_once_with({
@@ -407,6 +412,115 @@ class ShopTest(unittest.TestCase):
             self.auth_create_client.call_args.kwargs["options"].headers["Authorization"],
             "Bearer user-access-token",
         )
+
+    def run_payment(self, *, price_at_check=29900, fail=None):
+        """모의 Supabase 서버로 주문 생성부터 결제까지 실행합니다."""
+        self.login_test_user()
+        calls = []
+        cart_reads = []
+
+        def respond(request):
+            table = request.url.path.rsplit("/", 1)[-1]
+            method = request.method
+            params = dict(request.url.params)
+            body = json.loads(request.content) if request.content else None
+            admin = request.headers["apikey"] == "test-secret-key"
+            if method == "GET":
+                self.assertFalse(admin)
+                if table == "carts":
+                    cart_reads.append(1)
+                    price = 29900 if len(cart_reads) == 1 else price_at_check
+                    return httpx.Response(200, json=[cart_row(price=price, sale_price=None)])
+                if table == "orders":
+                    self.assertEqual(params["profile_id"], "eq.user-1")
+                    if params["status"] == "eq.paid":
+                        return httpx.Response(200, json=[{
+                            "order_number": "VF-TEST", "total_amount": 66800, "shipping_fee": 3000,
+                            "recipient_name": "받는 사람", "recipient_phone": "010-1234-5678",
+                            "shipping_address": "서울시 강남구", "shipping_memo": None,
+                            "items": [{"product_name": PRODUCT["name"], "color": "검정", "size": "M",
+                                       "quantity": 2, "price": 31900}],
+                        }])
+                    return httpx.Response(200, json=[{"id": ORDER_ID}])
+                return httpx.Response(200, json=[{
+                    "product_id": PRODUCT_ID, "option_id": OPTION_ID, "quantity": 2, "price": 31900,
+                }])
+            if method == "POST":
+                return httpx.Response(201, json=[{"id": ORDER_ID}])
+            calls.append((method, table, admin, params, body))
+            if fail == (method, table):
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json=[{"id": ORDER_ID}])
+
+        def real_client(url, key, options=None):
+            if options is None:
+                options = ClientOptions()
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        self.create_client.side_effect = real_client
+        self.auth_create_client.side_effect = real_client
+        response = self.client.post("/order/create", data={
+            "recipient_name": "받는 사람",
+            "phone": "010-1234-5678",
+            "address": "서울시 강남구",
+        })
+        return response, calls
+
+    def test_dummy_payment_updates_in_order_and_redirects_to_completion(self):
+        response, calls = self.run_payment()
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/order/complete/" + ORDER_ID)
+        self.assertEqual(
+            [call[:3] for call in calls],
+            [("PATCH", "product_options", True), ("PATCH", "orders", True),
+             ("DELETE", "carts", False), ("PATCH", "orders", True)],
+        )
+        self.assertEqual(calls[0][3]["stock"], "eq.5")
+        self.assertEqual(calls[0][4], {"stock": 3})
+        self.assertEqual(calls[1][4], {"total_amount": 63800, "shipping_fee": 0})
+        self.assertEqual(calls[3][4]["status"], "paid")
+        self.assertIn("paid_at", calls[3][4])
+
+        page = self.client.get(response.location)
+        self.assertEqual(page.status_code, 200)
+        html = page.get_data(as_text=True)
+        for expected in ("VF-TEST", "서울시 강남구", PRODUCT["name"], "63,800원", "66,800원",
+                         'href="/mypage"', "마이페이지로", "쇼핑 계속하기"):
+            self.assertIn(expected, html)
+
+    def test_order_complete_hides_orders_not_owned_by_user(self):
+        self.login_test_user()
+        query = self.orders_table.select.return_value
+        query.eq.return_value = query
+        query.execute.return_value.data = []
+
+        response = self.client.get("/order/complete/" + ORDER_ID)
+
+        self.assertEqual(response.status_code, 404)
+        query.eq.assert_any_call("profile_id", "user-1")
+
+    def test_dummy_payment_makes_no_secret_writes_if_price_changed(self):
+        with self.assertLogs("app", level="ERROR"):
+            response, calls = self.run_payment(price_at_check=30000)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(calls, [])
+        self.create_client.assert_not_called()
+        self.assertIn("가격이 변경되었습니다", response.get_data(as_text=True))
+
+    def test_dummy_payment_stops_at_the_failed_step(self):
+        for fail, expected_calls, partial in (
+            (("PATCH", "product_options"), 1, False),
+            (("DELETE", "carts"), 3, True),
+        ):
+            with self.subTest(fail=fail), self.assertLogs("app", level="ERROR"):
+                response, calls = self.run_payment(fail=fail)
+                self.assertEqual(response.status_code, 409)
+                self.assertIsNone(response.location)
+                self.assertEqual(len(calls), expected_calls)
+                self.assertEqual("다시 결제하지 말고" in response.get_data(as_text=True), partial)
 
     def test_order_create_requires_login_and_rejects_invalid_phone_or_stock(self):
         response = self.client.post("/order/create", json={})

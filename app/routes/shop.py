@@ -2,6 +2,8 @@
 
 import os
 import re
+from datetime import datetime, timezone
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_template, request, session, url_for
@@ -190,6 +192,173 @@ def cart_amounts(items):
     subtotal = sum(item["product"]["price"] * item["quantity"] for item in items if item["available"])
     shipping = 3000 if items and subtotal < 50000 else 0
     return subtotal, shipping, subtotal + shipping
+
+
+def dummy_payment_enabled():
+    return os.getenv("APP_ENV") == "test"
+
+
+class PaymentError(Exception):
+    def __init__(self, message, status=409):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def json_number(value):
+    amount = Decimal(str(value))
+    return int(amount) if amount == amount.to_integral_value() else float(amount)
+
+
+def verify_pending_order(order_id):
+    """사용자 JWT로 주문을 다시 검증하고 결제 대상과 금액을 반환합니다."""
+    orders = (
+        g.supabase.table("orders")
+        .select("id")
+        .eq("id", order_id)
+        .eq("profile_id", session["user_id"])
+        .eq("status", "pending")
+        .execute()
+        .data
+    )
+    if len(orders) != 1:
+        raise PaymentError("결제할 수 있는 주문을 찾을 수 없습니다.")
+
+    details = (
+        g.supabase.table("order_items")
+        .select("product_id,option_id,quantity,price")
+        .eq("order_id", order_id)
+        .execute()
+        .data
+    )
+    if not details or len({row["option_id"] for row in details}) != len(details):
+        raise PaymentError("주문 상품 정보가 올바르지 않습니다.")
+
+    cart_by_option = {item["option_id"]: item for item in user_cart_contents()}
+    lines = []
+    for detail in details:
+        item = cart_by_option.get(detail["option_id"])
+        quantity = detail["quantity"]
+        if (
+            item is None
+            or item["product_id"] != detail["product_id"]
+            or type(quantity) is not int
+            or quantity < 1
+            or item["quantity"] != quantity
+        ):
+            raise PaymentError("장바구니가 변경되었습니다. 장바구니에서 다시 주문해 주세요.")
+        if not item["available"]:
+            raise PaymentError("판매가 중지된 상품이 있어 결제할 수 없습니다.")
+        if quantity > item["stock"]:
+            raise PaymentError("재고가 부족한 상품이 있어 결제할 수 없습니다.")
+        # 단가는 user_cart_contents에서 현재 판매가와 옵션 추가 금액으로 계산합니다.
+        if Decimal(str(item["product"]["price"])) != Decimal(str(detail["price"])):
+            raise PaymentError("상품 가격이 변경되었습니다. 장바구니에서 다시 주문해 주세요.")
+        lines.append(item)
+
+    _, shipping, total = cart_amounts(lines)
+    return lines, json_number(shipping), json_number(total)
+
+
+def require_one_row(rows, message):
+    if len(rows) != 1:
+        raise PaymentError(message)
+
+
+def pay_order(order_id, order_number):
+    """더미 결제 성공을 가정하고 DB를 순서대로 갱신합니다. 자동 롤백은 없습니다."""
+    stage = "주문 검증"
+    changed = False
+    try:
+        lines, shipping, total = verify_pending_order(order_id)
+
+        url = os.getenv("SUPABASE_URL")
+        secret_key = os.getenv("SUPABASE_SECRET_KEY")
+        if not url or not secret_key:
+            raise PaymentError("결제 서버 설정이 올바르지 않습니다.", 503)
+        admin = create_client(url, secret_key)
+
+        stage = "재고 차감"
+        for line in lines:
+            # 검증 때 읽은 재고가 그대로일 때만 차감합니다.
+            rows = (
+                admin.table("product_options")
+                .update({"stock": line["stock"] - line["quantity"]})
+                .eq("id", line["option_id"])
+                .eq("product_id", line["product_id"])
+                .eq("stock", line["stock"])
+                .execute()
+                .data
+            )
+            require_one_row(rows, "재고가 변경되어 결제를 완료하지 못했습니다.")
+            changed = True
+
+        stage = "주문 금액 저장"
+        rows = (
+            admin.table("orders")
+            .update({"total_amount": total, "shipping_fee": shipping})
+            .eq("id", order_id)
+            .eq("profile_id", session["user_id"])
+            .eq("status", "pending")
+            .execute()
+            .data
+        )
+        require_one_row(rows, "주문 금액을 저장하지 못했습니다.")
+
+        stage = "장바구니 삭제"
+        for line in lines:
+            rows = (
+                g.supabase.table("carts")
+                .delete()
+                .eq("id", line["id"])
+                .eq("profile_id", session["user_id"])
+                .eq("quantity", line["quantity"])
+                .execute()
+                .data
+            )
+            require_one_row(rows, "장바구니가 변경되어 결제를 완료하지 못했습니다.")
+
+        stage = "결제 완료 저장"
+        rows = (
+            admin.table("orders")
+            .update({"status": "paid", "paid_at": datetime.now(timezone.utc).isoformat()})
+            .eq("id", order_id)
+            .eq("profile_id", session["user_id"])
+            .eq("status", "pending")
+            .execute()
+            .data
+        )
+        require_one_row(rows, "결제 완료 상태를 저장하지 못했습니다.")
+    except PaymentError as exc:
+        return payment_failure(order_id, order_number, stage, changed, exc.message, exc.status)
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        # 통신 오류는 DB에 반영됐는지 알 수 없으므로 변경된 것으로 간주합니다.
+        unknown = stage != "주문 검증" and not isinstance(exc, APIError)
+        current_app.logger.error("결제 요청 실패 (오류 유형: %s)", type(exc).__name__)
+        return payment_failure(
+            order_id, order_number, stage, changed or unknown,
+            "결제를 처리하지 못했습니다. 잠시 후 확인해 주세요.", 503,
+        )
+
+    return redirect(url_for("shop.order_complete", order_id=order_id), code=303)
+
+
+def payment_failure(order_id, order_number, stage, changed, message, status):
+    current_app.logger.error(
+        "결제 미완료 (주문 ID: %s, 단계: %s, 일부 반영 가능: %s)", order_id, stage, changed
+    )
+    if changed:
+        message += " 일부 처리가 반영되었을 수 있으니 다시 결제하지 말고 주문번호로 문의해 주세요."
+    if request.is_json:
+        return jsonify({
+            "success": False,
+            "message": message,
+            "order_id": order_id,
+            "order_number": order_number,
+        }), status
+    return render_template(
+        "checkout.html", payment_error=message, order_number=order_number
+    ), status
 
 
 @shop.app_context_processor
@@ -502,6 +671,8 @@ def checkout_review():
 def checkout():
     if not session.get("user_id"):
         return redirect(url_for("auth.login", error="login_required"), code=303)
+    if not dummy_payment_enabled():
+        abort(403, description="테스트 환경에서만 사용할 수 있는 결제 기능입니다.")
     items = cart_contents()
     if not items or any(item.get("stock") == 0 for item in items):
         return redirect(url_for("shop.cart"), code=303)
@@ -657,6 +828,9 @@ def create_order():
             )
         abort(503, description="주문 항목을 저장하지 못했습니다. 다시 시도해 주세요.")
 
+    if dummy_payment_enabled():
+        return pay_order(order_id, order_number)
+
     g.cart_count = sum(item["quantity"] for item in items)
     if request.is_json:
         return jsonify({
@@ -665,3 +839,33 @@ def create_order():
             "order_number": order_number,
         }), 201
     return render_template("checkout.html", order_number=order_number), 201
+
+
+@shop.get("/order/complete/<order_id>")
+def order_complete(order_id):
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login", error="login_required"), code=303)
+    try:
+        order_id = str(UUID(order_id))
+    except ValueError:
+        abort(404, description="주문을 찾을 수 없습니다.")
+    try:
+        orders = (
+            g.supabase.table("orders")
+            .select(
+                "order_number,total_amount,shipping_fee,"
+                "recipient_name,recipient_phone,shipping_address,shipping_memo,"
+                "items:order_items(product_name,color,size,quantity,price)"
+            )
+            .eq("id", order_id)
+            .eq("profile_id", session["user_id"])
+            .eq("status", "paid")
+            .execute()
+            .data
+        )
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        current_app.logger.error("완료 주문 조회 실패 (오류 유형: %s)", type(exc).__name__)
+        abort(503, description="주문 정보를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.")
+    if not orders:
+        abort(404, description="결제가 완료된 주문을 찾을 수 없습니다.")
+    return render_template("order_complete.html", order=orders[0])

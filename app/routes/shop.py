@@ -140,35 +140,30 @@ def user_cart_contents():
     try:
         rows = (
             g.supabase.table("carts")
-            .select("id,product_id,option_id,quantity")
+            .select(
+                "id,product_id,option_id,quantity,"
+                "product:products!carts_product_id_fkey(id,name,price,sale_price,is_active),"
+                "option:product_options!cart_option_product_fk(id,product_id,color,size,stock,additional_price)"
+            )
             .eq("profile_id", session["user_id"])
             .execute()
             .data
         )
-        if not rows:
-            return []
-        options = (
-            g.supabase.table("product_options")
-            .select("id,product_id,color,size,additional_price")
-            .in_("id", list({row["option_id"] for row in rows}))
-            .execute()
-            .data
-        )
-        products = fetch_products(product_ids=list({row["product_id"] for row in rows}))
-    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError, ProductLookupError) as exc:
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
         current_app.logger.error("장바구니 조회 실패 (오류 유형: %s)", type(exc).__name__)
         abort(503, description="장바구니를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.")
 
-    products_by_id = {str(product["id"]): product for product in products}
-    options_by_id = {str(option["id"]): option for option in options}
     items = []
     for row in rows:
-        product = products_by_id.get(str(row["product_id"]))
-        option = options_by_id.get(str(row["option_id"]))
+        product = row["product"]
+        option = row["option"]
         item = {
             "id": row["id"],
             "quantity": row["quantity"],
-            "available": bool(product and option and str(option["product_id"]) == str(row["product_id"])),
+            "available": bool(
+                product and product["is_active"] and option
+                and str(option["product_id"]) == str(row["product_id"])
+            ),
         }
         if item["available"]:
             item["product"] = {
@@ -177,8 +172,21 @@ def user_cart_contents():
             }
             item["color"] = option["color"]
             item["size"] = option["size"]
+            item["stock"] = option["stock"]
         items.append(item)
     return items
+
+
+def cart_blocked(item):
+    return not item["available"] or (
+        item.get("stock") is not None and item["quantity"] > item["stock"]
+    )
+
+
+def cart_amounts(items):
+    subtotal = sum(item["product"]["price"] * item["quantity"] for item in items if item["available"])
+    shipping = 3000 if items and subtotal < 50000 else 0
+    return subtotal, shipping, subtotal + shipping
 
 
 @shop.app_context_processor
@@ -246,9 +254,16 @@ def cart():
     items = cart_contents()
     if session.get("user_id"):
         g.cart_count = sum(item["quantity"] for item in items)
-    total = sum(item["product"]["price"] * item["quantity"] for item in items if item["available"])
-    return render_template("cart.html", items=items, total=total,
-                           has_unavailable=any(not item["available"] for item in items))
+    subtotal, shipping, total = cart_amounts(items)
+    return render_template(
+        "cart.html", items=items, subtotal=subtotal, shipping=shipping, total=total,
+        has_blocked=any(cart_blocked(item) for item in items),
+        has_sold_out=any(item.get("stock") == 0 for item in items),
+        has_unavailable=any(not item["available"] for item in items),
+        has_insufficient=any(
+            item.get("stock") is not None and 0 < item["stock"] < item["quantity"] for item in items
+        ),
+    )
 
 
 @shop.post("/cart/add")
@@ -452,14 +467,32 @@ def remove_from_cart():
     return redirect(url_for("shop.cart"), code=303)
 
 
-@shop.post("/checkout")
-def checkout():
+def orderable_cart():
     items = cart_contents()
     if not items:
         abort(400, description="주문할 상품이 없습니다.")
     if any(not item["available"] for item in items):
         abort(400, description="판매 중지된 상품을 장바구니에서 삭제해 주세요.")
-    total = sum(item["product"]["price"] * item["quantity"] for item in items)
+    if any(cart_blocked(item) for item in items):
+        abort(400, description="품절되었거나 재고가 부족한 상품을 확인해 주세요.")
+    return items
+
+
+@shop.get("/order/checkout")
+def checkout_review():
+    items = orderable_cart()
+    if session.get("user_id"):
+        g.cart_count = sum(item["quantity"] for item in items)
+    subtotal, shipping, total = cart_amounts(items)
+    return render_template(
+        "checkout_review.html", items=items, subtotal=subtotal, shipping=shipping, total=total
+    )
+
+
+@shop.post("/checkout")
+def checkout():
+    items = orderable_cart()
+    _, _, total = cart_amounts(items)
     if session.get("user_id"):
         try:
             deleted = (

@@ -22,6 +22,19 @@ PRODUCT = {
 }
 
 
+def cart_row(*, quantity=2, stock=5, price=29900, sale_price=19900, additional_price=2000):
+    return {
+        "id": CART_ID,
+        "product_id": PRODUCT_ID,
+        "option_id": OPTION_ID,
+        "quantity": quantity,
+        "product": {"id": PRODUCT_ID, "name": PRODUCT["name"], "price": price,
+                    "sale_price": sale_price, "is_active": True},
+        "option": {"id": OPTION_ID, "product_id": PRODUCT_ID, "color": "검정", "size": "M",
+                   "stock": stock, "additional_price": additional_price},
+    }
+
+
 class ShopTest(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict("os.environ", {
@@ -211,18 +224,7 @@ class ShopTest(unittest.TestCase):
 
     def test_authenticated_cart_displays_saved_options_and_price(self):
         self.login_test_user()
-        self.user_cart_query.execute.return_value.data = [{
-            "id": "00000000-0000-4000-8000-000000000021",
-            "product_id": PRODUCT_ID,
-            "option_id": "00000000-0000-4000-8000-000000000011",
-            "quantity": 2,
-        }]
-        self.user_option_query.in_.return_value = self.user_option_query
-        self.user_option_query.execute.return_value.data = [{
-            "id": "00000000-0000-4000-8000-000000000011",
-            "product_id": PRODUCT_ID, "color": "검정", "size": "M",
-            "additional_price": 2000,
-        }]
+        self.user_cart_query.execute.return_value.data = [cart_row()]
         response = self.client.get("/cart")
         self.assertEqual(response.status_code, 200)
         html = response.get_data(as_text=True)
@@ -235,7 +237,69 @@ class ShopTest(unittest.TestCase):
         self.assertIn("쇼핑 계속하기", html)
         self.assertIn('action="/cart/{}"'.format(CART_ID), html)
         self.assertIn('name="quantity" type="number" min="1"', html)
+        self.assertIn('action="/order/checkout"', html)
+        self.assertIn("46,800원", html)
+        self.assertIn("3,000원", html)
+        self.assertIn('data-quantity-change="-1"', html)
+        self.assertIn('data-quantity-change="1"', html)
         self.user_cart_query.eq.assert_any_call("profile_id", "user-1")
+        selected = self.user_carts_table.select.call_args.args[0]
+        self.assertIn("products!carts_product_id_fkey", selected)
+        self.assertIn("product_options!cart_option_product_fk", selected)
+
+    def test_cart_shipping_boundary_and_zero_sale_price(self):
+        self.login_test_user()
+        for price, expected_shipping, expected_total in (
+            (49999, "3,000원", "52,999원"),
+            (50000, "무료", "50,000원"),
+            (0, "3,000원", "3,000원"),
+        ):
+            with self.subTest(price=price):
+                self.user_cart_query.execute.return_value.data = [
+                    cart_row(quantity=1, price=99999, sale_price=price, additional_price=0),
+                ]
+                html = self.client.get("/cart").get_data(as_text=True)
+                self.assertIn('id="cart-shipping">{}</span>'.format(expected_shipping), html)
+                self.assertIn('class="cart-total">{}</strong>'.format(expected_total), html)
+
+    def test_sold_out_item_disables_order_and_quantity_changes(self):
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [cart_row(stock=0)]
+        html = self.client.get("/cart").get_data(as_text=True)
+        self.assertIn("품절됨", html)
+        self.assertIn("품절된 상품이 있어 주문할 수 없습니다", html)
+        self.assertIn('data-stock="0"', html)
+        self.assertRegex(html, r'data-quantity-change="-1"[^>]*disabled')
+        self.assertRegex(html, r'data-quantity-change="1"[^>]*disabled')
+        self.assertRegex(html, r'id="checkout-button"[^>]*disabled')
+        self.assertEqual(self.client.get("/order/checkout").status_code, 400)
+        self.assertEqual(self.client.post("/checkout").status_code, 400)
+        self.user_carts_table.delete.assert_not_called()
+
+    def test_cart_blocks_checkout_for_insufficient_or_inaccessible_items(self):
+        self.login_test_user()
+        for item, notice in (
+            (cart_row(quantity=2, stock=1), "재고가 부족한 상품의 수량을 변경해 주세요."),
+            ({**cart_row(), "option": None}, "판매 중지된 상품을 삭제해 주세요."),
+        ):
+            with self.subTest(notice=notice):
+                self.user_cart_query.execute.return_value.data = [item]
+                html = self.client.get("/cart").get_data(as_text=True)
+                self.assertIn(notice, html)
+                self.assertRegex(html, r'id="checkout-button"[^>]*disabled')
+                self.assertEqual(self.client.post("/checkout").status_code, 400)
+        self.user_carts_table.delete.assert_not_called()
+
+    def test_checkout_review_uses_delivery_charge_without_deleting_cart(self):
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [cart_row()]
+        response = self.client.get("/order/checkout")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("43,800원", html)
+        self.assertIn("3,000원", html)
+        self.assertIn("46,800원", html)
+        self.user_carts_table.delete.assert_not_called()
 
     def test_authenticated_cart_remove_filters_profile_and_cart_id(self):
         self.login_test_user()
@@ -314,23 +378,14 @@ class ShopTest(unittest.TestCase):
     def test_authenticated_checkout_deletes_only_displayed_cart_rows(self):
         self.login_test_user()
         cart_id = "00000000-0000-4000-8000-000000000021"
-        self.user_cart_query.execute.return_value.data = [{
-            "id": cart_id, "product_id": PRODUCT_ID,
-            "option_id": "00000000-0000-4000-8000-000000000011", "quantity": 2,
-        }]
-        self.user_option_query.in_.return_value = self.user_option_query
-        self.user_option_query.execute.return_value.data = [{
-            "id": "00000000-0000-4000-8000-000000000011",
-            "product_id": PRODUCT_ID, "color": "검정", "size": "M",
-            "additional_price": 2000,
-        }]
+        self.user_cart_query.execute.return_value.data = [cart_row()]
         delete = self.user_carts_table.delete.return_value
         delete.eq.return_value = delete
         delete.in_.return_value = delete
         delete.execute.return_value.data = [{"id": cart_id}]
         response = self.client.post("/checkout")
         self.assertEqual(response.status_code, 200)
-        self.assertIn("43,800원", response.get_data(as_text=True))
+        self.assertIn("46,800원", response.get_data(as_text=True))
         delete.eq.assert_any_call("profile_id", "user-1")
         delete.in_.assert_called_once_with("id", [cart_id])
 
@@ -353,6 +408,11 @@ class ShopTest(unittest.TestCase):
             self.assertTrue(request.url.path.endswith("/carts"))
             if request.method == "GET":
                 self.assertEqual(request.url.params.get("profile_id"), "eq.user-1")
+                if "product:products!" in request.url.params.get("select", ""):
+                    return httpx.Response(200, json=[
+                        {**row, "product": cart_row()["product"], "option": cart_row()["option"]}
+                        for row in saved
+                    ])
                 return httpx.Response(200, json=saved)
             self.assertEqual(request.method, "POST")
             self.assertEqual(request.url.params.get("on_conflict"), "profile_id,option_id")
@@ -540,7 +600,7 @@ class ShopTest(unittest.TestCase):
         response = self.client.get("/cart")
         self.assertIn("39,800원", response.get_data(as_text=True))
         response = self.client.post("/checkout")
-        self.assertIn("39,800원", response.get_data(as_text=True))
+        self.assertIn("42,800원", response.get_data(as_text=True))
         self.assertIn("실제 결제는 진행되지 않았습니다", response.get_data(as_text=True))
         self.assertIn("장바구니가 비어 있습니다", self.client.get("/cart").get_data(as_text=True))
         self.query.in_.assert_any_call("id", [PRODUCT_ID])

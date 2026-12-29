@@ -9,25 +9,32 @@
       {% for item in items %}
       <div class="cart-row" data-quantity="{{ item.quantity }}"
            data-subtotal="{{ item.product.price * item.quantity if item.available else 0 }}"
-           data-available="{{ '1' if item.available else '0' }}">
+           data-available="{{ '1' if item.available else '0' }}"
+           data-stock="{{ item.stock if item.stock is defined else -1 }}">
         {% if item.available %}
         <div>
           <strong>{{ item.product.name }}</strong>
+          {% if item.stock is defined and item.stock == 0 %}<span class="badge text-bg-danger ms-2">품절됨</span>{% endif %}
           {% if item.color or item.size %}<p class="text-secondary mb-0">{{ item.color }} · {{ item.size }}</p>{% endif %}
-          <p class="text-secondary mb-0">{{ "{:,}".format(item.product.price) }}원 · {{ item.quantity }}개</p>
+          <p class="text-secondary mb-0">{{ "{:,}".format(item.product.price) }}원 · <span class="cart-row-quantity">{{ item.quantity }}</span>개</p>
           {% if session.get('user_id') %}
           <form class="cart-quantity-form mt-2" action="{{ url_for('shop.update_cart_quantity', cart_id=item.id) }}">
             <label class="form-label visually-hidden" for="quantity-{{ item.id }}">{{ item.product.name }} 수량</label>
             <div class="d-flex align-items-center gap-2">
+              <button class="btn btn-outline-dark btn-sm" type="button" aria-label="수량 줄이기"
+                      data-quantity-change="-1" {% if item.stock == 0 or item.quantity <= 1 %}disabled{% endif %}>−</button>
               <input class="form-control form-control-sm w-auto" id="quantity-{{ item.id }}"
-                     name="quantity" type="number" min="1" step="1" value="{{ item.quantity }}" required>
-              <button class="btn btn-outline-dark btn-sm" type="submit">수량 변경</button>
+                     name="quantity" type="number" min="1" step="1" value="{{ item.quantity }}" required
+                     {% if item.stock == 0 %}disabled{% endif %}>
+              <button class="btn btn-outline-dark btn-sm" type="button" aria-label="수량 늘리기"
+                      data-quantity-change="1" {% if item.stock == 0 %}disabled{% endif %}>+</button>
+              <button class="btn btn-outline-dark btn-sm" type="submit" {% if item.stock == 0 %}disabled{% endif %}>수량 변경</button>
             </div>
             <p class="text-danger small mt-1 mb-0" role="alert"></p>
           </form>
           {% endif %}
         </div>
-        <strong>{{ "{:,}".format(item.product.price * item.quantity) }}원</strong>
+        <strong class="cart-row-subtotal">{{ "{:,}".format(item.product.price * item.quantity) }}원</strong>
         {% else %}
         <div><strong>판매 중지된 상품</strong><p class="text-secondary mb-0">주문하려면 삭제해 주세요.</p></div>
         {% endif %}
@@ -42,11 +49,14 @@
       {% endfor %}
     </div>
     <div class="cart-summary">
-      <div class="d-flex justify-content-between mb-3"><span>상품 금액</span><strong class="cart-total">{{ "{:,}".format(total) }}원</strong></div>
-      <div class="d-flex justify-content-between mb-3"><span>배송비</span><span>무료</span></div>
+      <div class="d-flex justify-content-between mb-3"><span>상품 금액</span><strong id="cart-subtotal">{{ "{:,}".format(subtotal) }}원</strong></div>
+      <div class="d-flex justify-content-between mb-3"><span>배송비</span><span id="cart-shipping">{% if shipping %}{{ "{:,}".format(shipping) }}원{% else %}무료{% endif %}</span></div>
       <div class="d-flex justify-content-between summary-total"><strong>총 결제 금액</strong><strong class="cart-total">{{ "{:,}".format(total) }}원</strong></div>
-      <form method="post" action="{{ url_for('shop.checkout') }}">
-        <button class="btn btn-dark w-100 mt-4 py-3" id="checkout-button" type="submit" {% if has_unavailable %}disabled{% endif %}>데모 주문하기</button>
+      <p class="text-danger small mt-3 mb-0 {% if not has_sold_out %}d-none{% endif %}" id="sold-out-notice">품절된 상품이 있어 주문할 수 없습니다.</p>
+      <p class="text-danger small mt-3 mb-0 {% if not has_insufficient %}d-none{% endif %}" id="insufficient-notice">재고가 부족한 상품의 수량을 변경해 주세요.</p>
+      <p class="text-danger small mt-3 mb-0 {% if not has_unavailable %}d-none{% endif %}" id="unavailable-notice">판매 중지된 상품을 삭제해 주세요.</p>
+      <form method="get" action="{{ url_for('shop.checkout_review') }}">
+        <button class="btn btn-dark w-100 mt-4 py-3" id="checkout-button" type="submit" {% if has_blocked %}disabled{% endif %}>주문하기</button>
       </form>
       <p class="demo-note mb-0">실제 결제는 진행되지 않습니다.</p>
     </div>
@@ -80,30 +90,88 @@
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js"></script>
 {% endif %}
 <script>
+  function formatCartPrice(price) {
+    return `${new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 20}).format(price)}원`;
+  }
+
+  function refreshCart() {
+    const rows = [...document.querySelectorAll(".cart-list .cart-row")];
+    const subtotal = rows.reduce((sum, item) => sum + Number(item.dataset.subtotal), 0);
+    const shipping = rows.length > 0 && subtotal < 50000 ? 3000 : 0;
+    document.getElementById("cart-subtotal").textContent = formatCartPrice(subtotal);
+    document.getElementById("cart-shipping").textContent = shipping ? formatCartPrice(shipping) : "무료";
+    document.querySelectorAll(".cart-total").forEach((element) => {
+      element.textContent = formatCartPrice(subtotal + shipping);
+    });
+    const count = document.querySelector(".cart-count");
+    if (count) count.textContent = rows.reduce((sum, item) => sum + Number(item.dataset.quantity), 0);
+    const soldOut = rows.some((item) => item.dataset.available === "1" && Number(item.dataset.stock) === 0);
+    const insufficient = rows.some((item) => {
+      const stock = Number(item.dataset.stock);
+      return item.dataset.available === "1" && stock > 0 && Number(item.dataset.quantity) > stock;
+    });
+    const unavailable = rows.some((item) => item.dataset.available === "0");
+    document.getElementById("sold-out-notice").classList.toggle("d-none", !soldOut);
+    document.getElementById("insufficient-notice").classList.toggle("d-none", !insufficient);
+    document.getElementById("unavailable-notice").classList.toggle("d-none", !unavailable);
+    document.getElementById("checkout-button").disabled = soldOut || insufficient || unavailable;
+    if (rows.length === 0) {
+      document.querySelector(".cart-list").classList.add("d-none");
+      document.querySelector(".cart-summary").classList.add("d-none");
+      document.getElementById("cart-empty").classList.remove("d-none");
+    }
+  }
+
   document.querySelectorAll(".cart-quantity-form").forEach((form) => {
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
+    const row = form.closest(".cart-row");
+    const input = form.elements.quantity;
+    const buttons = form.querySelectorAll("button");
+
+    async function updateQuantity(quantity) {
       const error = form.querySelector('[role="alert"]');
-      const button = form.querySelector('button[type="submit"]');
       error.textContent = "";
-      button.disabled = true;
+      buttons.forEach((button) => { button.disabled = true; });
+      input.disabled = true;
       try {
         const response = await fetch(form.action, {
           method: "PATCH",
           headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({quantity: Number(form.elements.quantity.value)})
+          body: JSON.stringify({quantity})
         });
         if (response.redirected) {
           window.location.assign(response.url);
           return;
         }
         const result = await response.json();
-        if (!response.ok) throw new Error(result.message || "수량을 변경하지 못했습니다.");
-        window.location.reload();
+        if (!response.ok) {
+          error.textContent = result.message || "수량을 변경하지 못했습니다.";
+          return;
+        }
+        row.dataset.quantity = quantity;
+        row.dataset.subtotal = result.subtotal;
+        input.value = quantity;
+        row.querySelector(".cart-row-quantity").textContent = quantity;
+        row.querySelector(".cart-row-subtotal").textContent = formatCartPrice(result.subtotal);
+        refreshCart();
       } catch (exception) {
-        error.textContent = exception.message || "수량을 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.";
-        button.disabled = false;
+        error.textContent = "수량을 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+      } finally {
+        input.disabled = Number(row.dataset.stock) === 0;
+        buttons.forEach((button) => {
+          button.disabled = Number(row.dataset.stock) === 0 ||
+            (button.dataset.quantityChange === "-1" && Number(row.dataset.quantity) <= 1);
+        });
       }
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      updateQuantity(Number(input.value));
+    });
+    form.querySelectorAll("[data-quantity-change]").forEach((button) => {
+      button.addEventListener("click", () => {
+        updateQuantity(Number(row.dataset.quantity) + Number(button.dataset.quantityChange));
+      });
     });
   });
 
@@ -144,20 +212,7 @@
           return;
         }
         row.remove();
-        const rows = [...document.querySelectorAll(".cart-list .cart-row")];
-        const total = rows.reduce((sum, item) => sum + Number(item.dataset.subtotal), 0);
-        document.querySelectorAll(".cart-total").forEach((element) => {
-          element.textContent = `${new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 20}).format(total)}원`;
-        });
-        const count = document.querySelector(".cart-count");
-        if (count) count.textContent = rows.reduce((sum, item) => sum + Number(item.dataset.quantity), 0);
-        document.getElementById("checkout-button").disabled =
-          rows.some((item) => item.dataset.available === "0");
-        if (rows.length === 0) {
-          document.querySelector(".cart-list").classList.add("d-none");
-          document.querySelector(".cart-summary").classList.add("d-none");
-          document.getElementById("cart-empty").classList.remove("d-none");
-        }
+        refreshCart();
         bootstrap.Modal.getOrCreateInstance(deleteModal).hide();
       } catch (exception) {
         deleteError.textContent = "상품을 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.";

@@ -15,7 +15,7 @@
         {% if product.has_sale_price %}
         <span class="text-secondary text-decoration-line-through fw-normal me-2">{{ product.formatted_regular_price }}</span>
         {% endif %}
-        <strong>{{ product.formatted_price }}</strong>
+        <strong id="current-price" data-base-price="{{ product.sale_price if product.sale_price is not none else product.price }}">{{ product.formatted_price }}</strong>
       </p>
       <form method="post" action="{{ url_for('shop.add_to_cart') }}" id="product-form"
             data-sizes-url="{{ url_for('shop.product_sizes', product_id=product.id) }}">
@@ -41,6 +41,7 @@
           <div class="form-text" id="stock-message" aria-live="polite">사이즈를 선택해 주세요.</div>
         </div>
         <div class="alert alert-danger d-none" id="option-error" role="alert"></div>
+        <div class="alert alert-success d-none" id="add-success" role="status"></div>
         <button class="btn btn-dark w-100 py-3" id="add-to-cart" type="submit" disabled>장바구니 담기</button>
       </form>
     </div>
@@ -53,7 +54,14 @@
   const quantityInput = document.getElementById("quantity");
   const stockMessage = document.getElementById("stock-message");
   const errorMessage = document.getElementById("option-error");
+  const successMessage = document.getElementById("add-success");
   const addToCartButton = document.getElementById("add-to-cart");
+  const currentPrice = document.getElementById("current-price");
+  const basePrice = Number(currentPrice.dataset.basePrice);
+
+  function formatPrice(price) {
+    return `${new Intl.NumberFormat("ko-KR").format(price)}원`;
+  }
 
   function resetSizes(message) {
     sizeSelect.replaceChildren(new Option(message, ""));
@@ -61,11 +69,13 @@
     quantityInput.disabled = true;
     addToCartButton.disabled = true;
     stockMessage.textContent = "사이즈를 선택해 주세요.";
+    currentPrice.textContent = formatPrice(basePrice);
   }
 
   colorSelect.addEventListener("change", async () => {
     resetSizes("사이즈를 선택해 주세요");
     errorMessage.classList.add("d-none");
+    successMessage.classList.add("d-none");
     if (!colorSelect.value) return;
 
     try {
@@ -74,17 +84,23 @@
       const response = await fetch(url);
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "옵션을 불러오지 못했습니다.");
-      for (const option of result.sizes) {
+      for (const option of result) {
         const soldOut = option.stock === 0;
+        const additionalPrice = Number(option.additional_price || 0);
+        const priceLabel = additionalPrice
+          ? ` (${additionalPrice > 0 ? "+" : ""}${formatPrice(additionalPrice)})`
+          : "";
         const sizeOption = new Option(
-          soldOut ? `${option.size} (품절)` : option.size,
+          `${option.size}${priceLabel}${soldOut ? " (품절)" : ""}`,
           option.size
         );
         sizeOption.disabled = soldOut;
+        sizeOption.dataset.optionId = option.id;
         sizeOption.dataset.stock = option.stock;
+        sizeOption.dataset.additionalPrice = additionalPrice;
         sizeSelect.add(sizeOption);
       }
-      if (result.sizes.length === 0) {
+      if (result.length === 0) {
         resetSizes("선택 가능한 사이즈가 없습니다");
       } else {
         sizeSelect.disabled = false;
@@ -105,11 +121,46 @@
       return;
     }
     const stock = Number(selected.dataset.stock);
+    const additionalPrice = Number(selected.dataset.additionalPrice || 0);
     quantityInput.max = Math.min(10, stock);
     quantityInput.value = 1;
     quantityInput.disabled = stock < 1;
     addToCartButton.disabled = stock < 1;
     stockMessage.textContent = `재고 ${stock}개`;
+    currentPrice.textContent = formatPrice(basePrice + additionalPrice);
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    errorMessage.classList.add("d-none");
+    successMessage.classList.add("d-none");
+    addToCartButton.disabled = true;
+
+    try {
+      const selected = sizeSelect.selectedOptions[0];
+      const response = await fetch(form.action, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          option_id: selected.dataset.optionId,
+          quantity: Number(quantityInput.value)
+        })
+      });
+      if (response.redirected) {
+        window.location.assign(response.url);
+        return;
+      }
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message || "장바구니에 담지 못했습니다.");
+      successMessage.textContent = result.message;
+      successMessage.classList.remove("d-none");
+    } catch (error) {
+      errorMessage.textContent = error.message || "장바구니에 담지 못했습니다. 잠시 후 다시 시도해 주세요.";
+      errorMessage.classList.remove("d-none");
+    } finally {
+      addToCartButton.disabled = !sizeSelect.value
+        || Number(sizeSelect.selectedOptions[0].dataset.stock) < 1;
+    }
   });
 </script>
 {% endblock %}

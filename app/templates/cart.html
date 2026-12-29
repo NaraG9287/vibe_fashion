@@ -13,13 +13,24 @@
           <strong>{{ item.product.name }}</strong>
           {% if item.color or item.size %}<p class="text-secondary mb-0">{{ item.color }} · {{ item.size }}</p>{% endif %}
           <p class="text-secondary mb-0">{{ "{:,}".format(item.product.price) }}원 · {{ item.quantity }}개</p>
+          {% if session.get('user_id') %}
+          <form class="cart-quantity-form mt-2" action="{{ url_for('shop.update_cart_quantity', cart_id=item.id) }}">
+            <label class="form-label visually-hidden" for="quantity-{{ item.id }}">{{ item.product.name }} 수량</label>
+            <div class="d-flex align-items-center gap-2">
+              <input class="form-control form-control-sm w-auto" id="quantity-{{ item.id }}"
+                     name="quantity" type="number" min="1" step="1" value="{{ item.quantity }}" required>
+              <button class="btn btn-outline-dark btn-sm" type="submit">수량 변경</button>
+            </div>
+            <p class="text-danger small mt-1 mb-0" role="alert"></p>
+          </form>
+          {% endif %}
         </div>
         <strong>{{ "{:,}".format(item.product.price * item.quantity) }}원</strong>
         {% else %}
         <div><strong>판매 중지된 상품</strong><p class="text-secondary mb-0">주문하려면 삭제해 주세요.</p></div>
         {% endif %}
         <form method="post" action="{{ url_for('shop.remove_from_cart') }}">
-          <input type="hidden" name="product_id" value="{{ item.id }}">
+          <input type="hidden" name="{{ 'cart_id' if session.get('user_id') else 'product_id' }}" value="{{ item.id }}">
           <button class="btn btn-outline-dark btn-sm" type="submit">삭제</button>
         </form>
       </div>
@@ -38,4 +49,34 @@
     <div class="empty-state"><h2>장바구니가 비어 있어요</h2><p>마음에 드는 상품을 담아보세요.</p><a class="btn btn-dark px-4 py-3" href="{{ url_for('shop.index') }}">상품 둘러보기</a></div>
   {% endif %}
 </section>
+{% if session.get('user_id') %}
+<script>
+  document.querySelectorAll(".cart-quantity-form").forEach((form) => {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const error = form.querySelector('[role="alert"]');
+      const button = form.querySelector('button[type="submit"]');
+      error.textContent = "";
+      button.disabled = true;
+      try {
+        const response = await fetch(form.action, {
+          method: "PATCH",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({quantity: Number(form.elements.quantity.value)})
+        });
+        if (response.redirected) {
+          window.location.assign(response.url);
+          return;
+        }
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.message || "수량을 변경하지 못했습니다.");
+        window.location.reload();
+      } catch (exception) {
+        error.textContent = exception.message || "수량을 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.";
+        button.disabled = false;
+      }
+    });
+  });
+</script>
+{% endif %}
 {% endblock %}

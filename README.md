@@ -15,7 +15,7 @@ python run.py
 
 설치 후 Windows에서는 프로젝트 폴더의 `run.bat`을 실행할 수 있습니다. 서버가 시작되면 브라우저에서 http://localhost:5000 을 자동으로 엽니다.
 
-프로젝트 폴더의 `.env`에 `SUPABASE_URL`과 `SUPABASE_PUBLISHABLE_KEY`를 설정하세요. Supabase의 `products` 테이블에 대한 공개 조회 권한이 필요합니다. 상품 상세 페이지의 옵션 선택에는 `product_options` 테이블의 `color`, `size`, `stock` 컬럼에 대한 공개 조회 권한도 필요합니다. 상품, Bootstrap과 이미지를 불러오려면 PC가 인터넷에 연결되어 있어야 합니다.
+프로젝트 폴더의 `.env`에 `SUPABASE_URL`과 `SUPABASE_PUBLISHABLE_KEY`를 설정하세요. Supabase의 `products` 테이블에 대한 공개 조회 권한이 필요합니다. 상품 상세 페이지의 옵션 선택에는 `product_options` 테이블의 `color`, `size`, `stock`, `additional_price` 컬럼에 대한 공개 조회 권한도 필요합니다. 상품, Bootstrap과 이미지를 불러오려면 PC가 인터넷에 연결되어 있어야 합니다.
 
 이메일 인증을 사용하려면 Supabase Auth의 Site URL을 `http://localhost:5000`으로 설정하고, Redirect URLs 허용 목록에 `http://localhost:5000/auth/confirm`과 `http://localhost:5000/auth/reset-password`를 추가하세요. 다른 주소로 앱에 접속한다면 `SITE_URL` 환경 변수도 그 주소에 맞춰 설정해야 합니다. Supabase의 가입 확인 메일 템플릿 링크는 아래와 같이 OTP 해시를 앱으로 전달해야 합니다.
 
@@ -37,7 +37,9 @@ Flask 세션에는 Supabase 토큰이 포함되므로, `SESSION_FILE_DIR`을 소
 
 로그인 토큰과 만료 시간은 서버 세션에만 저장하며 브라우저에는 HttpOnly, SameSite=Lax 세션 식별자 쿠키만 전달합니다. `SITE_URL`이 HTTPS이면 Secure도 적용됩니다. 인증된 요청에는 사용자 JWT와 publishable key를 사용하는 독립적인 Supabase 클라이언트를 준비하고, 만료가 임박하면 refresh token을 갱신합니다. 갱신에 실패하면 서버 세션을 삭제하고 재로그인을 안내합니다. 파일 저장소에는 토큰이 암호화되지 않은 채 저장되므로 운영체제의 접근 권한과 백업을 보호하세요. 특히 Windows에서는 세션 디렉터리와 파일의 ACL을 앱 실행 계정으로 제한해야 합니다.
 
-마이페이지는 요청별 `g.supabase`로 로그인 사용자의 `profiles` 행을 조회하므로 해당 사용자의 조회를 허용하는 RLS 정책이 필요합니다. 이름·전화번호 수정 폼은 표시만 하며 저장 기능은 아직 없습니다. 주문·환불 탭도 안내 문구만 표시합니다. 현재 장바구니와 주문은 Supabase 사용자 테이블이 아닌 서버 세션 기반 데모이며, 이 프로젝트는 사용자 테이블이나 RLS 정책을 생성하지 않습니다.
+마이페이지는 요청별 `g.supabase`로 로그인 사용자의 `profiles` 행을 조회하므로 해당 사용자의 조회를 허용하는 RLS 정책이 필요합니다. 이름·전화번호 수정 폼은 표시만 하며 저장 기능은 아직 없습니다. 주문·환불 탭도 안내 문구만 표시합니다. 로그인 사용자의 장바구니 추가·조회·삭제 및 데모 주문은 사용자 JWT로 `carts` 테이블을 사용합니다. `profile_id`, `product_id`, `option_id`, `quantity` 컬럼과 `(profile_id, option_id)` 고유 제약 조건, 사용자별 SELECT·INSERT·UPDATE·DELETE RLS 정책이 필요합니다. 데모 주문 시 장바구니 항목을 삭제하지만 실제 주문이나 결제는 저장하지 않습니다. 이 프로젝트는 테이블이나 사용자별 RLS 정책을 생성하지 않습니다.
+
+로그인 사용자는 장바구니에서 수량을 변경할 수 있습니다. `PATCH /cart/<cart_id>`에 정수 `quantity`를 JSON으로 전달하면 현재 상품 판매가와 옵션 추가금을 반영한 `subtotal`을 반환합니다. 재고가 부족하면 변경하지 않고 오류를 반환합니다.
 
 이메일 인증 수단이 연결된 사용자는 마이페이지에서 현재 비밀번호를 확인한 후 새 비밀번호로 변경할 수 있습니다. 기존 로그인 세션에 인증 수단 정보가 없다면 다시 로그인해야 합니다. 비밀번호 조건은 회원가입과 동일하게 Supabase Auth 설정을 따릅니다. 변경은 사용자 인증 세션으로 처리하며 관리자 키를 사용하지 않습니다.
 

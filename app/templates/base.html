@@ -17,7 +17,7 @@
       <a class="brand" href="{{ url_for('shop.index') }}">VIBE<span>-</span>FASHION</a>
       <div class="d-flex flex-wrap align-items-center gap-3 gap-md-4">
         <a class="nav-link" href="{{ url_for('shop.index') }}#products">컬렉션</a>
-        <a class="nav-link" href="{{ url_for('shop.cart') }}">장바구니 <span class="cart-count">{{ cart_count }}</span></a>
+        <a class="nav-link" href="{{ url_for('shop.cart') }}">장바구니 {% if cart_count is not none %}<span class="cart-count">{{ cart_count }}</span>{% endif %}</a>
         {% if session.get("user_id") %}
         <a class="nav-link" href="{{ url_for('auth.mypage') }}">마이페이지</a>
         <span class="nav-link" aria-label="로그인 수단">{{ {"kakao": "카카오 로그인", "microsoft": "Microsoft 로그인"}.get(session.get("login_method"), "이메일 로그인") }}</span>

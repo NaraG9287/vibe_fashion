@@ -2,9 +2,8 @@
 
 import os
 from uuid import UUID
-from urllib.parse import quote
 
-from flask import Blueprint, abort, current_app, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_template, request, session, url_for
 from httpx import HTTPError, InvalidURL
 from postgrest.exceptions import APIError
 from supabase import create_client
@@ -64,7 +63,7 @@ def fetch_color_sizes(product_id, color):
         return (
             create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_PUBLISHABLE_KEY"))
             .table("product_options")
-            .select("size,stock")
+            .select("id,size,stock,additional_price")
             .eq("product_id", product_id)
             .eq("color", color)
             .order("size")
@@ -92,6 +91,9 @@ def cart_item_quantity(value):
 
 
 def cart_contents():
+    if session.get("user_id"):
+        return user_cart_contents()
+
     cart_items = session.get("cart", {})
     valid_ids = []
     for cart_key in cart_items:
@@ -115,11 +117,17 @@ def cart_contents():
         if product is None:
             items.append({"id": cart_key, "quantity": quantity, "available": False})
         else:
+            additional_price = 0
+            if isinstance(value, dict):
+                additional_price = value.get("additional_price") or 0
             item = {
                 "id": cart_key,
                 "quantity": quantity,
                 "available": True,
-                "product": {"name": product["name"], "price": selling_price(product)},
+                "product": {
+                    "name": product["name"],
+                    "price": selling_price(product) + additional_price,
+                },
             }
             if isinstance(value, dict):
                 item["color"] = value.get("color")
@@ -128,8 +136,55 @@ def cart_contents():
     return items
 
 
+def user_cart_contents():
+    try:
+        rows = (
+            g.supabase.table("carts")
+            .select("id,product_id,option_id,quantity")
+            .eq("profile_id", session["user_id"])
+            .execute()
+            .data
+        )
+        if not rows:
+            return []
+        options = (
+            g.supabase.table("product_options")
+            .select("id,product_id,color,size,additional_price")
+            .in_("id", list({row["option_id"] for row in rows}))
+            .execute()
+            .data
+        )
+        products = fetch_products(product_ids=list({row["product_id"] for row in rows}))
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError, ProductLookupError) as exc:
+        current_app.logger.error("장바구니 조회 실패 (오류 유형: %s)", type(exc).__name__)
+        abort(503, description="장바구니를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.")
+
+    products_by_id = {str(product["id"]): product for product in products}
+    options_by_id = {str(option["id"]): option for option in options}
+    items = []
+    for row in rows:
+        product = products_by_id.get(str(row["product_id"]))
+        option = options_by_id.get(str(row["option_id"]))
+        item = {
+            "id": row["id"],
+            "quantity": row["quantity"],
+            "available": bool(product and option and str(option["product_id"]) == str(row["product_id"])),
+        }
+        if item["available"]:
+            item["product"] = {
+                "name": product["name"],
+                "price": selling_price(product) + option["additional_price"],
+            }
+            item["color"] = option["color"]
+            item["size"] = option["size"]
+        items.append(item)
+    return items
+
+
 @shop.app_context_processor
 def cart_count():
+    if session.get("user_id"):
+        return {"cart_count": getattr(g, "cart_count", None)}
     return {"cart_count": sum(
         cart_item_quantity(value) for value in session.get("cart", {}).values()
     )}
@@ -168,7 +223,7 @@ def product_detail(product_id):
     return render_template("product_detail.html", product=product, colors=colors)
 
 
-@shop.get("/products/<product_id>/sizes")
+@shop.get("/api/products/<product_id>/sizes")
 def product_sizes(product_id):
     product_id = product_id_from(product_id)
     color = request.args.get("color", "").strip()
@@ -181,12 +236,16 @@ def product_sizes(product_id):
         sizes = fetch_color_sizes(product_id, color)
     except ProductLookupError:
         return jsonify({"error": "상품 옵션을 불러올 수 없습니다. 잠시 후 다시 시도해 주세요."}), 503
-    return jsonify({"sizes": sizes})
+    for option in sizes:
+        option["additional_price"] = option.get("additional_price") or 0
+    return jsonify(sizes)
 
 
 @shop.route("/cart")
 def cart():
     items = cart_contents()
+    if session.get("user_id"):
+        g.cart_count = sum(item["quantity"] for item in items)
     total = sum(item["product"]["price"] * item["quantity"] for item in items if item["available"])
     return render_template("cart.html", items=items, total=total,
                            has_unavailable=any(not item["available"] for item in items))
@@ -194,49 +253,175 @@ def cart():
 
 @shop.post("/cart/add")
 def add_to_cart():
-    product_id = product_id_from(request.form.get("product_id"), status=400)
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login"), code=303)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "message": "요청 형식이 올바르지 않습니다."}), 400
+    option_id = payload.get("option_id")
+    quantity = payload.get("quantity")
+    if not isinstance(option_id, str) or type(quantity) is not int or quantity < 1:
+        return jsonify({"success": False, "message": "옵션과 수량을 확인해 주세요."}), 400
     try:
-        products = fetch_products(product_ids=[product_id])
-    except ProductLookupError:
-        abort(503, description="상품 정보를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.")
-    if not products:
-        abort(400, description="상품을 찾을 수 없습니다.")
+        option_id = str(UUID(option_id))
+    except ValueError:
+        return jsonify({"success": False, "message": "옵션 ID가 올바르지 않습니다."}), 400
 
     try:
-        quantity = int(request.form.get("quantity", "1"))
-    except (TypeError, ValueError):
-        abort(400, description="수량을 확인해 주세요.")
-    if not 1 <= quantity <= 10:
-        abort(400, description="수량은 1개부터 10개까지 선택할 수 있습니다.")
+        options = (
+            g.supabase.table("product_options")
+            .select("product_id,stock")
+            .eq("id", option_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+        if not options:
+            return jsonify({"success": False, "message": "상품 옵션을 찾을 수 없습니다."}), 404
 
-    cart_items = session.get("cart", {})
-    color = request.form.get("color", "").strip()
-    size = request.form.get("size", "").strip()
-    if color or size:
-        if not color or not size:
-            abort(400, description="색상과 사이즈를 모두 선택해 주세요.")
-        try:
-            sizes = fetch_color_sizes(product_id, color)
-        except ProductLookupError:
-            abort(503, description="상품 옵션을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
-        selected = next((option for option in sizes if option["size"] == size), None)
-        if selected is None:
-            abort(400, description="선택한 옵션을 찾을 수 없습니다.")
-        if selected["stock"] < 1:
-            abort(400, description="선택한 옵션은 품절되었습니다.")
-        cart_key = "{}|{}|{}".format(product_id, quote(color, safe=""), quote(size, safe=""))
-        existing = cart_item_quantity(cart_items.get(cart_key, 0))
-        if existing + quantity > selected["stock"]:
-            abort(400, description="선택한 옵션의 재고보다 많은 수량을 담을 수 없습니다.")
-        cart_items[cart_key] = {"color": color, "size": size, "quantity": existing + quantity}
-    else:
-        cart_items[product_id] = cart_items.get(product_id, 0) + quantity
-    session["cart"] = cart_items
-    return redirect(url_for("shop.cart"), code=303)
+        option = options[0]
+        stock = option["stock"]
+        if quantity > stock:
+            return jsonify({
+                "success": False,
+                "message": "재고가 부족합니다(현재 {}개)".format(stock),
+            }), 409
+
+        existing_rows = (
+            g.supabase.table("carts")
+            .select("quantity")
+            .eq("profile_id", session["user_id"])
+            .eq("option_id", option_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+        existing_quantity = existing_rows[0]["quantity"] if existing_rows else 0
+        accumulated_quantity = existing_quantity + quantity
+        if accumulated_quantity > stock:
+            return jsonify({
+                "success": False,
+                "message": "재고가 부족합니다(현재 {}개)".format(stock),
+            }), 409
+
+        g.supabase.table("carts").upsert(
+            {
+                "profile_id": session["user_id"],
+                "product_id": option["product_id"],
+                "option_id": option_id,
+                "quantity": accumulated_quantity,
+            },
+            on_conflict="profile_id,option_id",
+        ).execute()
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        code = getattr(exc, "code", "")
+        if not isinstance(code, str) or not code.isascii() or not code.isalnum() or len(code) > 10:
+            code = "-"
+        current_app.logger.error(
+            "Supabase 장바구니 처리 실패 (오류 유형: %s, 상태 코드: %s, 오류 코드: %s)",
+            type(exc).__name__,
+            getattr(exc, "status", "-"),
+            code,
+        )
+        return jsonify({
+            "success": False,
+            "message": "장바구니에 담지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        }), 503
+    return jsonify({"success": True, "message": "장바구니에 담겼습니다"})
+
+
+@shop.patch("/cart/<cart_id>")
+def update_cart_quantity(cart_id):
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login"), code=303)
+
+    try:
+        cart_id = str(UUID(cart_id))
+    except ValueError:
+        return jsonify({"success": False, "message": "장바구니 상품을 찾을 수 없습니다."}), 404
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or type(payload.get("quantity")) is not int or payload["quantity"] < 1:
+        return jsonify({"success": False, "message": "수량은 1개 이상이어야 합니다."}), 400
+    quantity = payload["quantity"]
+
+    try:
+        rows = (
+            g.supabase.table("carts")
+            .select("id,product_id,option_id")
+            .eq("id", cart_id)
+            .eq("profile_id", session["user_id"])
+            .limit(1)
+            .execute()
+            .data
+        )
+        if not rows:
+            return jsonify({"success": False, "message": "장바구니 상품을 찾을 수 없습니다."}), 404
+        item = rows[0]
+        options = (
+            g.supabase.table("product_options")
+            .select("stock,additional_price")
+            .eq("id", item["option_id"])
+            .eq("product_id", item["product_id"])
+            .limit(1)
+            .execute()
+            .data
+        )
+        if not options:
+            return jsonify({"success": False, "message": "상품 옵션을 찾을 수 없습니다."}), 404
+        option = options[0]
+        if quantity > option["stock"]:
+            return jsonify({
+                "success": False,
+                "message": "재고가 부족합니다(현재 {}개)".format(option["stock"]),
+            }), 409
+
+        products = fetch_products(product_ids=[item["product_id"]])
+        if not products:
+            return jsonify({"success": False, "message": "판매 중인 상품을 찾을 수 없습니다."}), 404
+        updated = (
+            g.supabase.table("carts")
+            .update({"quantity": quantity})
+            .eq("id", cart_id)
+            .eq("profile_id", session["user_id"])
+            .eq("product_id", item["product_id"])
+            .eq("option_id", item["option_id"])
+            .execute()
+            .data
+        )
+        if not updated:
+            return jsonify({"success": False, "message": "장바구니가 변경되었습니다. 다시 확인해 주세요."}), 409
+        subtotal = (selling_price(products[0]) + option["additional_price"]) * updated[0]["quantity"]
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError, ProductLookupError) as exc:
+        current_app.logger.error("장바구니 수량 변경 실패 (오류 유형: %s)", type(exc).__name__)
+        return jsonify({
+            "success": False,
+            "message": "장바구니 수량을 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        }), 503
+    return jsonify({"success": True, "subtotal": subtotal})
 
 
 @shop.post("/cart/remove")
 def remove_from_cart():
+    if session.get("user_id"):
+        cart_id = product_id_from(request.form.get("cart_id"), status=400)
+        try:
+            deleted = (
+                g.supabase.table("carts")
+                .delete()
+                .eq("profile_id", session["user_id"])
+                .eq("id", cart_id)
+                .execute()
+                .data
+            )
+        except (APIError, HTTPError, InvalidURL, SupabaseException) as exc:
+            current_app.logger.error("장바구니 삭제 실패 (오류 유형: %s)", type(exc).__name__)
+            abort(503, description="장바구니에서 삭제하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        if not deleted:
+            abort(404, description="장바구니 상품을 찾을 수 없습니다.")
+        return redirect(url_for("shop.cart"), code=303)
+
     cart_items = session.get("cart", {})
     cart_items.pop(request.form.get("product_id"), None)
     session["cart"] = cart_items
@@ -245,11 +430,28 @@ def remove_from_cart():
 
 @shop.post("/checkout")
 def checkout():
-    if not session.get("cart", {}):
-        abort(400, description="주문할 상품이 없습니다.")
     items = cart_contents()
+    if not items:
+        abort(400, description="주문할 상품이 없습니다.")
     if any(not item["available"] for item in items):
         abort(400, description="판매 중지된 상품을 장바구니에서 삭제해 주세요.")
     total = sum(item["product"]["price"] * item["quantity"] for item in items)
-    session.pop("cart", None)
+    if session.get("user_id"):
+        try:
+            deleted = (
+                g.supabase.table("carts")
+                .delete()
+                .eq("profile_id", session["user_id"])
+                .in_("id", [item["id"] for item in items])
+                .execute()
+                .data
+            )
+        except (APIError, HTTPError, InvalidURL, SupabaseException) as exc:
+            current_app.logger.error("데모 주문 장바구니 삭제 실패 (오류 유형: %s)", type(exc).__name__)
+            abort(503, description="데모 주문을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        if len(deleted) != len(items):
+            abort(409, description="장바구니가 변경되었습니다. 다시 확인해 주세요.")
+        g.cart_count = 0
+    else:
+        session.pop("cart", None)
     return render_template("checkout.html", total=total)

@@ -853,19 +853,18 @@ def order_complete(order_id):
         orders = (
             g.supabase.table("orders")
             .select(
-                "order_number,total_amount,shipping_fee,"
+                "status,order_number,total_amount,shipping_fee,"
                 "recipient_name,recipient_phone,shipping_address,shipping_memo,"
                 "items:order_items(product_name,color,size,quantity,price)"
             )
             .eq("id", order_id)
             .eq("profile_id", session["user_id"])
-            .eq("status", "paid")
             .execute()
             .data
         )
     except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
-        current_app.logger.error("완료 주문 조회 실패 (오류 유형: %s)", type(exc).__name__)
+        current_app.logger.error("주문 조회 실패 (오류 유형: %s)", type(exc).__name__)
         abort(503, description="주문 정보를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.")
     if not orders:
-        abort(404, description="결제가 완료된 주문을 찾을 수 없습니다.")
+        abort(404, description="주문을 찾을 수 없습니다.")
     return render_template("order_complete.html", order=orders[0])

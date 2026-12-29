@@ -433,8 +433,9 @@ class ShopTest(unittest.TestCase):
                     return httpx.Response(200, json=[cart_row(price=price, sale_price=None)])
                 if table == "orders":
                     self.assertEqual(params["profile_id"], "eq.user-1")
-                    if params["status"] == "eq.paid":
+                    if "items:order_items" in params["select"]:
                         return httpx.Response(200, json=[{
+                            "status": "paid",
                             "order_number": "VF-TEST", "total_amount": 66800, "shipping_fee": 3000,
                             "recipient_name": "받는 사람", "recipient_phone": "010-1234-5678",
                             "shipping_address": "서울시 강남구", "shipping_memo": None,
@@ -489,6 +490,26 @@ class ShopTest(unittest.TestCase):
         for expected in ("VF-TEST", "서울시 강남구", PRODUCT["name"], "63,800원", "66,800원",
                          'href="/mypage"', "마이페이지로", "쇼핑 계속하기"):
             self.assertIn(expected, html)
+
+    def test_order_complete_shows_badge_for_each_status(self):
+        self.login_test_user()
+        query = self.orders_table.select.return_value
+        query.eq.return_value = query
+        for status, label, color in (
+            ("pending", "결제대기", "secondary"), ("paid", "결제완료", "primary"),
+            ("preparing", "상품준비중", "primary"), ("shipped", "배송중", "info"),
+            ("delivered", "배송완료", "success"), ("refund_requested", "환불신청됨", "warning"),
+            ("refunded", "환불완료", "warning"), ("cancelled", "주문취소", "secondary"),
+        ):
+            with self.subTest(status=status):
+                query.execute.return_value.data = [{
+                    "status": status, "order_number": "VF-TEST",
+                    "total_amount": 0, "shipping_fee": 0, "items": [],
+                }]
+                html = self.client.get("/order/complete/" + ORDER_ID).get_data(as_text=True)
+                self.assertIn(f'text-bg-{color} fs-6">{label}</span>', html)
+                self.assertEqual("상품 준비가 시작되면" in html, status == "paid")
+                self.assertEqual("주문이 완료되었습니다" in html, status == "paid")
 
     def test_order_complete_hides_orders_not_owned_by_user(self):
         self.login_test_user()

@@ -1,14 +1,34 @@
 {% extends "base.html" %}
-{% block title %}주문 완료 | VIBE-FASHION{% endblock %}
+{% set status_badges = {
+  "pending": ("결제대기", "secondary"),
+  "paid": ("결제완료", "primary"),
+  "preparing": ("상품준비중", "primary"),
+  "shipped": ("배송중", "info"),
+  "delivered": ("배송완료", "success"),
+  "refund_requested": ("환불신청됨", "warning"),
+  "refunded": ("환불완료", "warning"),
+  "cancelled": ("주문취소", "secondary"),
+} %}
+{% block title %}{% if order.status == "paid" %}주문 완료{% else %}주문 상세{% endif %} | VIBE-FASHION{% endblock %}
 {% block content %}
 <section class="container inner-page">
   <div class="row justify-content-center">
     <div class="col-lg-8">
       <div class="text-center mb-5">
+        {% if order.status == "paid" %}
         <p class="eyebrow">DEMO ORDER COMPLETE</p>
         <h1 class="page-title">주문이 완료되었습니다!</h1>
+        {% else %}
+        <p class="eyebrow">ORDER DETAIL</p>
+        <h1 class="page-title">주문 상세</h1>
+        {% endif %}
+        {% set status_label, status_color = status_badges[order.status] %}
+        <p><span class="badge text-bg-{{ status_color }} fs-6">{{ status_label }}</span></p>
+        {% if order.status == "paid" %}
+        <div class="alert alert-primary" role="status">상품 준비가 시작되면 마이페이지에서 배송 상태를 확인하실 수 있습니다</div>
+        {% endif %}
         <p class="mb-1">주문번호 <strong class="text-break">{{ order.order_number }}</strong></p>
-        <p class="demo-note">테스트용 더미 결제이며 실제 결제는 진행되지 않았습니다.</p>
+        <p class="demo-note">테스트용 주문이며 실제 결제는 진행되지 않습니다.</p>
       </div>
 
       <div class="card mb-4">
@@ -50,9 +70,13 @@
       <div class="card mb-4">
         <div class="card-body">
           <h2 class="h5 card-title fw-bold mb-3">결제 금액</h2>
+          {% if order.total_amount %}
           <div class="d-flex justify-content-between mb-2"><span>상품 금액</span><span>{{ "{:,.0f}".format(order.total_amount - order.shipping_fee) }}원</span></div>
           <div class="d-flex justify-content-between mb-2"><span>배송비</span><span>{% if order.shipping_fee %}{{ "{:,.0f}".format(order.shipping_fee) }}원{% else %}무료{% endif %}</span></div>
           <div class="d-flex justify-content-between border-top pt-3"><strong>최종 금액</strong><strong>{{ "{:,.0f}".format(order.total_amount) }}원</strong></div>
+          {% else %}
+          <p class="text-secondary mb-0">결제 금액이 확정되지 않았습니다.</p>
+          {% endif %}
         </div>
       </div>
 

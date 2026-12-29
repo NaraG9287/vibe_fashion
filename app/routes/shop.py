@@ -1,6 +1,7 @@
 """상품 목록과 데모 장바구니 페이지."""
 
 import os
+import re
 from uuid import UUID
 
 from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_template, request, session, url_for
@@ -467,8 +468,9 @@ def remove_from_cart():
     return redirect(url_for("shop.cart"), code=303)
 
 
-def orderable_cart():
-    items = cart_contents()
+def orderable_cart(items=None):
+    if items is None:
+        items = cart_contents()
     if not items:
         abort(400, description="주문할 상품이 없습니다.")
     if any(not item["available"] for item in items):
@@ -480,35 +482,65 @@ def orderable_cart():
 
 @shop.get("/order/checkout")
 def checkout_review():
-    items = orderable_cart()
-    if session.get("user_id"):
-        g.cart_count = sum(item["quantity"] for item in items)
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login", error="login_required"), code=303)
+    items = cart_contents()
+    if not items or any(item.get("stock") == 0 for item in items):
+        return redirect(url_for("shop.cart"), code=303)
+    items = orderable_cart(items)
+    g.cart_count = sum(item["quantity"] for item in items)
     subtotal, shipping, total = cart_amounts(items)
     return render_template(
-        "checkout_review.html", items=items, subtotal=subtotal, shipping=shipping, total=total
+        "checkout_review.html", items=items, subtotal=subtotal, shipping=shipping, total=total,
+        form_values={}, error_message=None,
     )
 
 
 @shop.post("/checkout")
 def checkout():
-    items = orderable_cart()
-    _, _, total = cart_amounts(items)
-    if session.get("user_id"):
-        try:
-            deleted = (
-                g.supabase.table("carts")
-                .delete()
-                .eq("profile_id", session["user_id"])
-                .in_("id", [item["id"] for item in items])
-                .execute()
-                .data
-            )
-        except (APIError, HTTPError, InvalidURL, SupabaseException) as exc:
-            current_app.logger.error("데모 주문 장바구니 삭제 실패 (오류 유형: %s)", type(exc).__name__)
-            abort(503, description="데모 주문을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.")
-        if len(deleted) != len(items):
-            abort(409, description="장바구니가 변경되었습니다. 다시 확인해 주세요.")
-        g.cart_count = 0
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login", error="login_required"), code=303)
+    items = cart_contents()
+    if not items or any(item.get("stock") == 0 for item in items):
+        return redirect(url_for("shop.cart"), code=303)
+    items = orderable_cart(items)
+    form_values = {
+        "recipient_name": request.form.get("recipient_name", "").strip(),
+        "phone": request.form.get("phone", "").strip(),
+        "address": request.form.get("address", "").strip(),
+        "memo": request.form.get("memo", "").strip(),
+    }
+    if not form_values["recipient_name"]:
+        error_message = "수령인 이름을 입력해 주세요."
+    elif not re.fullmatch(r"010-\d{4}-\d{4}", form_values["phone"]):
+        error_message = "휴대폰 번호를 010-0000-0000 형식으로 입력해 주세요."
+    elif len(form_values["address"]) < 5:
+        error_message = "배송 주소를 5자 이상 입력해 주세요."
     else:
-        session.pop("cart", None)
+        error_message = None
+
+    if error_message:
+        subtotal, shipping, total = cart_amounts(items)
+        g.cart_count = sum(item["quantity"] for item in items)
+        return render_template(
+            "checkout_review.html", items=items, subtotal=subtotal, shipping=shipping, total=total,
+            form_values=form_values, error_message=error_message,
+        ), 400
+
+    _, _, total = cart_amounts(items)
+    try:
+        deleted = (
+            g.supabase.table("carts")
+            .delete()
+            .eq("profile_id", session["user_id"])
+            .in_("id", [item["id"] for item in items])
+            .execute()
+            .data
+        )
+    except (APIError, HTTPError, InvalidURL, SupabaseException) as exc:
+        current_app.logger.error("데모 주문 장바구니 삭제 실패 (오류 유형: %s)", type(exc).__name__)
+        abort(503, description="데모 주문을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+    if len(deleted) != len(items):
+        abort(409, description="장바구니가 변경되었습니다. 다시 확인해 주세요.")
+    g.cart_count = 0
     return render_template("checkout.html", total=total)

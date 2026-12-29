@@ -1,29 +1,77 @@
 {% extends "base.html" %}
-{% block title %}데모 주문 확인 | VIBE-FASHION{% endblock %}
+{% block title %}주문서 | VIBE-FASHION{% endblock %}
 {% block content %}
 <section class="container inner-page">
-  <p class="eyebrow">DEMO CHECKOUT</p>
-  <h1 class="page-title">데모 주문 확인</h1>
-  <div class="cart-list">
-    {% for item in items %}
-    <div class="cart-row">
-      <div>
-        <strong>{{ item.product.name }}</strong>
-        {% if item.color or item.size %}<p class="text-secondary mb-0">{{ item.color }} · {{ item.size }}</p>{% endif %}
-        <p class="text-secondary mb-0">{{ "{:,}".format(item.product.price) }}원 · {{ item.quantity }}개</p>
+  <p class="eyebrow">CHECKOUT</p>
+  <h1 class="page-title">주문서</h1>
+  {% if error_message %}
+  <div class="alert alert-danger" role="alert">{{ error_message }}</div>
+  {% endif %}
+
+  <div class="row g-5">
+    <div class="col-lg-7">
+      <h2 class="h5 fw-bold mb-3">주문 상품</h2>
+      <div class="cart-list">
+        {% for item in items %}
+        <div class="cart-row">
+          <div>
+            <strong>{{ item.product.name }}</strong>
+            {% if item.color or item.size %}<p class="text-secondary mb-0">{{ item.color }} · {{ item.size }}</p>{% endif %}
+            <p class="text-secondary mb-0">{{ "{:,}".format(item.product.price) }}원 · {{ item.quantity }}개</p>
+          </div>
+          <strong>{{ "{:,}".format(item.product.price * item.quantity) }}원</strong>
+        </div>
+        {% endfor %}
       </div>
-      <strong>{{ "{:,}".format(item.product.price * item.quantity) }}원</strong>
+
+      <h2 class="h5 fw-bold mt-5 mb-3">배송지 정보</h2>
+      <form method="post" action="{{ url_for('shop.checkout') }}" id="checkout-form">
+        <div class="mb-3">
+          <label class="form-label" for="recipient-name">수령인 이름</label>
+          <input class="form-control" id="recipient-name" name="recipient_name" type="text"
+                 autocomplete="name" value="{{ form_values.get('recipient_name', '') }}" required>
+        </div>
+        <div class="mb-3">
+          <label class="form-label" for="phone">휴대폰 번호</label>
+          <input class="form-control" id="phone" name="phone" type="tel"
+                 autocomplete="tel" inputmode="tel" pattern="010-[0-9]{4}-[0-9]{4}"
+                 placeholder="010-0000-0000" value="{{ form_values.get('phone', '') }}" required
+                 aria-describedby="phone-help">
+          <div class="form-text" id="phone-help">010-0000-0000 형식으로 입력해 주세요.</div>
+        </div>
+        <div class="mb-3">
+          <label class="form-label" for="address">배송 주소</label>
+          <textarea class="form-control" id="address" name="address" rows="3" minlength="5"
+                    autocomplete="street-address" required>{{ form_values.get('address', '') }}</textarea>
+          <div class="form-text">주소는 5자 이상 입력해 주세요.</div>
+        </div>
+        <div class="mb-4">
+          <label class="form-label" for="memo">배송 메모 <span class="text-secondary">(선택)</span></label>
+          <textarea class="form-control" id="memo" name="memo" rows="2"
+                    placeholder="배송 시 요청 사항을 입력해 주세요">{{ form_values.get('memo', '') }}</textarea>
+        </div>
+      </form>
     </div>
-    {% endfor %}
-  </div>
-  <div class="cart-summary">
-    <div class="d-flex justify-content-between mb-3"><span>상품 금액</span><strong>{{ "{:,}".format(subtotal) }}원</strong></div>
-    <div class="d-flex justify-content-between mb-3"><span>배송비</span><span>{% if shipping %}{{ "{:,}".format(shipping) }}원{% else %}무료{% endif %}</span></div>
-    <div class="d-flex justify-content-between summary-total"><strong>총 결제 금액</strong><strong>{{ "{:,}".format(total) }}원</strong></div>
-    <form method="post" action="{{ url_for('shop.checkout') }}">
-      <button class="btn btn-dark w-100 mt-4 py-3" type="submit">데모 주문 확인</button>
-    </form>
-    <p class="demo-note mb-0">실제 결제는 진행되지 않으며 장바구니는 비워집니다.</p>
+
+    <aside class="col-lg-5">
+      <div class="cart-summary mt-lg-0">
+        <h2 class="h5 fw-bold mb-4">결제 금액</h2>
+        <div class="d-flex justify-content-between mb-3"><span>상품 금액</span><strong>{{ "{:,}".format(subtotal) }}원</strong></div>
+        <div class="d-flex justify-content-between mb-3"><span>배송비</span><span>{% if shipping %}{{ "{:,}".format(shipping) }}원{% else %}무료{% endif %}</span></div>
+        <div class="d-flex justify-content-between summary-total"><strong>최종 금액</strong><strong>{{ "{:,}".format(total) }}원</strong></div>
+        <button class="btn btn-dark w-100 mt-4 py-3" type="submit" form="checkout-form"
+                data-checkout-submit>결제하기</button>
+        <p class="demo-note mb-0">테스트용 더미 결제이며 실제 결제는 진행되지 않습니다.</p>
+      </div>
+    </aside>
   </div>
 </section>
+<script>
+  document.getElementById("checkout-form").addEventListener("submit", () => {
+    document.querySelectorAll("[data-checkout-submit]").forEach((button) => {
+      button.disabled = true;
+      button.textContent = "결제 처리 중...";
+    });
+  });
+</script>
 {% endblock %}

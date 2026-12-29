@@ -37,7 +37,7 @@
         </div>
         <div class="mb-4">
           <label class="form-label fw-semibold" for="quantity">수량</label>
-          <input class="form-control" id="quantity" name="quantity" type="number" min="1" max="10" value="1" required disabled>
+          <input class="form-control" id="quantity" name="quantity" type="number" min="1" value="1" required disabled>
           <div class="form-text" id="stock-message" aria-live="polite">사이즈를 선택해 주세요.</div>
         </div>
         <div class="alert alert-danger d-none" id="option-error" role="alert"></div>
@@ -122,7 +122,7 @@
     }
     const stock = Number(selected.dataset.stock);
     const additionalPrice = Number(selected.dataset.additionalPrice || 0);
-    quantityInput.max = Math.min(10, stock);
+    quantityInput.max = stock;
     quantityInput.value = 1;
     quantityInput.disabled = stock < 1;
     addToCartButton.disabled = stock < 1;

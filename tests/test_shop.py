@@ -124,6 +124,8 @@ class ShopTest(unittest.TestCase):
                          "29,900원", "19,900원", "검정", "아이보리"):
             self.assertIn(expected, html)
         self.assertEqual(html.count('<option value="검정">'), 1)
+        self.assertIn("quantityInput.max = stock;", html)
+        self.assertNotIn('max="10"', html)
         self.options_table.select.assert_called_once_with("color")
         self.options_query.eq.assert_any_call("product_id", PRODUCT_ID)
 
@@ -175,6 +177,18 @@ class ShopTest(unittest.TestCase):
         self.assertEqual(response.json["message"], "재고가 부족합니다(현재 2개)")
         self.user_carts_table.select.assert_not_called()
         self.user_carts_table.upsert.assert_not_called()
+
+    def test_cart_add_allows_more_than_ten_when_stock_allows(self):
+        self.login_test_user()
+        self.user_option_query.execute.return_value.data = [{
+            "product_id": PRODUCT_ID, "stock": 20,
+        }]
+        response = self.client.post("/cart/add", json={
+            "option_id": "00000000-0000-4000-8000-000000000011",
+            "quantity": 11,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.user_carts_table.upsert.call_args.args[0]["quantity"], 11)
 
     def test_cart_add_rejects_accumulated_quantity_above_stock(self):
         self.login_test_user()
@@ -272,8 +286,10 @@ class ShopTest(unittest.TestCase):
         self.assertRegex(html, r'data-quantity-change="-1"[^>]*disabled')
         self.assertRegex(html, r'data-quantity-change="1"[^>]*disabled')
         self.assertRegex(html, r'id="checkout-button"[^>]*disabled')
-        self.assertEqual(self.client.get("/order/checkout").status_code, 400)
-        self.assertEqual(self.client.post("/checkout").status_code, 400)
+        response = self.client.get("/order/checkout")
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/cart")
+        self.assertEqual(self.client.post("/checkout").status_code, 303)
         self.user_carts_table.delete.assert_not_called()
 
     def test_cart_blocks_checkout_for_insufficient_or_inaccessible_items(self):
@@ -296,9 +312,50 @@ class ShopTest(unittest.TestCase):
         response = self.client.get("/order/checkout")
         self.assertEqual(response.status_code, 200)
         html = response.get_data(as_text=True)
-        self.assertIn("43,800원", html)
-        self.assertIn("3,000원", html)
-        self.assertIn("46,800원", html)
+        for expected in (
+            "주문서", "배송지 정보", "수령인 이름", "휴대폰 번호", "배송 주소", "배송 메모",
+            "010-[0-9]{4}-[0-9]{4}", "43,800원", "3,000원", "46,800원", "결제하기",
+            "테스트용 더미 결제",
+        ):
+            self.assertIn(expected, html)
+        self.assertIn('name="address" rows="3" minlength="5"', html)
+        self.assertIn('name="recipient_name"', html)
+        self.assertIn('name="phone"', html)
+        self.assertIn('name="memo"', html)
+        self.assertIn('button.disabled = true', html)
+        self.user_carts_table.delete.assert_not_called()
+
+    def test_checkout_requires_login_and_redirects_empty_cart(self):
+        response = self.client.get("/order/checkout")
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/auth/login?error=login_required")
+
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = []
+        response = self.client.get("/order/checkout")
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/cart")
+
+    def test_checkout_rejects_invalid_delivery_details_without_deleting_cart(self):
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [cart_row()]
+        response = self.client.post("/checkout", data={
+            "recipient_name": "받는 사람",
+            "phone": "01012345678",
+            "address": "서울",
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("010-0000-0000 형식", response.get_data(as_text=True))
+        self.assertIn('value="받는 사람"', response.get_data(as_text=True))
+        self.user_carts_table.delete.assert_not_called()
+
+        response = self.client.post("/checkout", data={
+            "recipient_name": "받는 사람",
+            "phone": "010-1234-5678",
+            "address": "서울",
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("주소를 5자 이상", response.get_data(as_text=True))
         self.user_carts_table.delete.assert_not_called()
 
     def test_authenticated_cart_remove_filters_profile_and_cart_id(self):
@@ -383,7 +440,11 @@ class ShopTest(unittest.TestCase):
         delete.eq.return_value = delete
         delete.in_.return_value = delete
         delete.execute.return_value.data = [{"id": cart_id}]
-        response = self.client.post("/checkout")
+        response = self.client.post("/checkout", data={
+            "recipient_name": "받는 사람",
+            "phone": "010-1234-5678",
+            "address": "서울시 강남구",
+        })
         self.assertEqual(response.status_code, 200)
         self.assertIn("46,800원", response.get_data(as_text=True))
         delete.eq.assert_any_call("profile_id", "user-1")
@@ -595,15 +656,24 @@ class ShopTest(unittest.TestCase):
         self.create_client.assert_not_called()
 
     def test_cart_and_demo_checkout_use_current_sale_price(self):
-        with self.client.session_transaction() as session:
-            session["cart"] = {PRODUCT_ID: 2}
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [
+            cart_row(quantity=2, additional_price=0),
+        ]
         response = self.client.get("/cart")
         self.assertIn("39,800원", response.get_data(as_text=True))
-        response = self.client.post("/checkout")
+        delete = self.user_carts_table.delete.return_value
+        delete.eq.return_value = delete
+        delete.in_.return_value = delete
+        delete.execute.return_value.data = [{"id": CART_ID}]
+        response = self.client.post("/checkout", data={
+            "recipient_name": "받는 사람",
+            "phone": "010-1234-5678",
+            "address": "서울시 강남구",
+        })
         self.assertIn("42,800원", response.get_data(as_text=True))
         self.assertIn("실제 결제는 진행되지 않았습니다", response.get_data(as_text=True))
-        self.assertIn("장바구니가 비어 있습니다", self.client.get("/cart").get_data(as_text=True))
-        self.query.in_.assert_any_call("id", [PRODUCT_ID])
+        self.user_carts_table.delete.assert_called_once()
 
     def test_invalid_product_and_empty_checkout(self):
         self.login_test_user()
@@ -614,7 +684,7 @@ class ShopTest(unittest.TestCase):
         self.assertEqual(self.client.post("/cart/add", json={
             "option_id": "00000000-0000-4000-8000-000000000011", "quantity": 1,
         }).status_code, 404)
-        self.assertEqual(self.client.post("/checkout").status_code, 400)
+        self.assertEqual(self.client.post("/checkout").status_code, 303)
 
     def test_unavailable_product_can_be_removed_but_not_ordered(self):
         with self.client.session_transaction() as session:
@@ -624,19 +694,17 @@ class ShopTest(unittest.TestCase):
         self.assertIn("판매 중지된 상품", html)
         self.assertIn('data-legacy-id="{}"'.format(PRODUCT_ID), html)
         self.assertIn("이 상품을 장바구니에서 삭제하시겠습니까?", html)
-        self.assertEqual(self.client.post("/checkout").status_code, 400)
+        self.assertEqual(self.client.post("/checkout").status_code, 303)
         response = self.client.post("/cart/remove", data={"product_id": PRODUCT_ID})
         self.assertEqual(response.status_code, 303)
         self.assertIn("장바구니가 비어 있습니다", self.client.get("/cart").get_data(as_text=True))
 
     def test_checkout_connection_failure_preserves_cart(self):
-        with self.client.session_transaction() as session:
-            session["cart"] = {PRODUCT_ID: 1}
-        self.query.execute.side_effect = ConnectError("connection failed")
+        self.login_test_user()
+        self.user_cart_query.execute.side_effect = ConnectError("connection failed")
         with self.assertLogs("app", level="ERROR"):
             self.assertEqual(self.client.post("/checkout").status_code, 503)
-        with self.client.session_transaction() as session:
-            self.assertEqual(session["cart"], {PRODUCT_ID: 1})
+        self.user_carts_table.delete.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,3 +1,13 @@
+{% macro refund_badge(status) %}
+{%- set badges = {
+  "requested": ("검토중", "badge-orange"),
+  "approved": ("승인됨", "text-bg-success"),
+  "rejected": ("반려됨", "text-bg-secondary"),
+} -%}
+{%- set label, style = badges.get(status, ("확인 필요", "text-bg-light")) -%}
+<span class="badge {{ style }}">{{ label }}</span>
+{%- endmacro %}
+
 {% macro status_badge(status, extra_class="") %}
 {%- set badges = {
   "pending": ("결제대기", "secondary"),

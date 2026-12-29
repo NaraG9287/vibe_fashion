@@ -486,27 +486,23 @@ def reset_password():
     )
 
 
-def _user_orders():
-    """로그인 사용자의 주문을 최신순으로 조회합니다. 실패하면 None을 반환합니다."""
+def _user_history(table, columns, action):
+    """로그인 사용자의 내역을 최신순으로 조회합니다. 실패하면 None을 반환합니다."""
     try:
-        orders = (
-            g.supabase.table("orders")
-            .select(
-                "id,order_number,created_at,total_amount,status,"
-                "items:order_items(product_name,color,size,quantity,price)"
-            )
+        rows = (
+            g.supabase.table(table)
+            .select(columns)
             .eq("profile_id", session["user_id"])
             .order("created_at", desc=True)
             .execute()
             .data
         )
     except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
-        _log_auth_error(exc, "주문 내역 조회")
+        _log_auth_error(exc, action)
         return None
-    for order in orders:
-        ordered_at = datetime.fromisoformat(order["created_at"]).astimezone(KST)
-        order["ordered_at"] = ordered_at.strftime("%Y-%m-%d %H:%M")
-    return orders
+    for row in rows:
+        row["created_at"] = datetime.fromisoformat(row["created_at"]).astimezone(KST)
+    return rows
 
 
 @auth.get("/mypage")
@@ -542,7 +538,15 @@ def mypage():
     return _render(
         "auth/mypage.html",
         profile=profiles[0],
-        orders=_user_orders(),
+        orders=_user_history(
+            "orders",
+            "id,order_number,created_at,total_amount,status,"
+            "items:order_items(product_name,color,size,quantity,price)",
+            "주문 내역 조회",
+        ),
+        refunds=_user_history(
+            "refunds", "id,created_at,amount,status,order:orders(order_number)", "환불 내역 조회"
+        ),
         social_success_message=MESSAGES.get(f"{method}_login_success"),
         has_email_identity=has_email_identity,
         password_change_csrf=session.get("password_change_csrf"),

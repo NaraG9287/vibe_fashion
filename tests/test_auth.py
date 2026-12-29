@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -37,6 +37,12 @@ class AuthTest(unittest.TestCase):
         }]
         self.orders_query = self.supabase.table.return_value.select.return_value.eq.return_value.order.return_value
         self.orders_query.execute.return_value.data = []
+        self.refunds_table = MagicMock()
+        self.refunds_query = self.refunds_table.select.return_value.eq.return_value.order.return_value
+        self.refunds_query.execute.return_value.data = []
+        self.supabase.table.side_effect = (
+            lambda name: self.refunds_table if name == "refunds" else self.supabase.table.return_value
+        )
         app = create_app()
         app.config.update(TESTING=True, SECRET_KEY="test-key")
         @app.get("/test-user-data")
@@ -579,7 +585,17 @@ class AuthTest(unittest.TestCase):
                                  refresh_token="refresh-token", expires_at=time.time() + 3600)
         response = self.client.get("/mypage")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual([call.args for call in self.supabase.table.call_args_list], [("profiles",), ("orders",)])
+        self.assertEqual(
+            [call.args for call in self.supabase.table.call_args_list],
+            [("profiles",), ("orders",), ("refunds",)],
+        )
+        self.refunds_table.select.assert_called_once_with(
+            "id,created_at,amount,status,order:orders(order_number)"
+        )
+        self.refunds_table.select.return_value.eq.assert_called_once_with("profile_id", "user-1")
+        self.refunds_table.select.return_value.eq.return_value.order.assert_called_once_with(
+            "created_at", desc=True
+        )
         select = self.supabase.table.return_value.select
         select.assert_any_call("full_name,email,phone")
         select.return_value.eq.assert_any_call("id", "user-1")
@@ -643,6 +659,41 @@ class AuthTest(unittest.TestCase):
         self.assertNotIn("아직 주문 내역이 없습니다", html)
         self.assertNotIn("access-token", "\n".join(logs.output))
 
+    def test_mypage_lists_refunds_with_status_badges(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        self.refunds_query.execute.return_value.data = [
+            {"id": str(index), "status": status, "amount": amount,
+             "created_at": "2026-01-01T20:30:00+00:00", "order": {"order_number": f"VF-{index}"}}
+            for index, (status, amount) in enumerate(
+                (("requested", 0), ("approved", 23000), ("rejected", 0))
+            )
+        ]
+        html = self.client.get("/mypage").get_data(as_text=True)
+        for expected in (
+            'badge-orange">검토중', 'text-bg-success">승인됨', 'text-bg-secondary">반려됨',
+            "2026-01-02", "VF-0", "VF-1", "VF-2", "미확정", "23,000원", "0원",
+        ):
+            self.assertIn(expected, html)
+        self.assertNotIn("아직 환불 내역이 없습니다", html)
+
+    def test_mypage_keeps_other_tabs_when_refund_query_fails(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        self.refunds_query.execute.side_effect = APIError({
+            "message": "access-token", "code": "42501", "hint": None, "details": None,
+        })
+        with self.assertLogs("app", level="ERROR") as logs:
+            response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("환불 내역을 불러올 수 없습니다", html)
+        self.assertIn("아직 주문 내역이 없습니다", html)
+        self.assertNotIn("아직 환불 내역이 없습니다", html)
+        self.assertNotIn("access-token", "\n".join(logs.output))
+
     def test_mypage_reports_missing_or_inaccessible_profile(self):
         with self.client.session_transaction() as flask_session:
             flask_session.update(user_id="user-1", access_token="access-token",
@@ -672,7 +723,7 @@ class AuthTest(unittest.TestCase):
             table = request.url.path.rsplit("/", 1)[-1]
             column = "id" if table == "profiles" else "profile_id"
             requests.append((request.headers["authorization"], table, request.url.params[column]))
-            if table == "orders":
+            if table != "profiles":
                 return httpx.Response(200, json=[])
             return httpx.Response(200, json=[{
                 "full_name": "이름", "email": None, "phone": None,
@@ -695,8 +746,8 @@ class AuthTest(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertIn("미등록", response.get_data(as_text=True))
         self.assertEqual(requests, [
-            ("Bearer jwt-1", "profiles", "eq.user-1"), ("Bearer jwt-1", "orders", "eq.user-1"),
-            ("Bearer jwt-2", "profiles", "eq.user-2"), ("Bearer jwt-2", "orders", "eq.user-2"),
+            (f"Bearer jwt-{user}", table, f"eq.user-{user}")
+            for user in (1, 2) for table in ("profiles", "orders", "refunds")
         ])
 
     def test_expired_session_refreshes_and_updates_server_storage(self):

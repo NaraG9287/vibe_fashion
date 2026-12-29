@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_order_status.html" import status_badge %}
+{% from "_order_status.html" import status_badge, refund_badge %}
 {% block title %}마이페이지 | VIBE-FASHION{% endblock %}
 {% block content %}
 <section class="container py-5" style="max-width: 640px;">
@@ -79,7 +79,7 @@
               <span class="flex-grow-1 text-break">
                 <span class="d-block mb-1">{{ status_badge(order.status) }}</span>
                 <strong class="d-block small">{{ order.order_number }}</strong>
-                <span class="d-block small text-body-secondary">{{ order.ordered_at }}</span>
+                <span class="d-block small text-body-secondary">{{ order.created_at.strftime("%Y-%m-%d %H:%M") }}</span>
                 <span class="d-block">총 금액 {% if order.total_amount %}{{ "{:,.0f}".format(order.total_amount) }}원{% else %}미확정{% endif %}</span>
               </span>
               <span class="small text-nowrap">상세보기</span>
@@ -110,7 +110,27 @@
       {% endif %}
     </div>
     <div class="tab-pane fade" id="refunds-panel" role="tabpanel" aria-labelledby="refunds-tab" tabindex="0">
+      {% if refunds is not defined or refunds is none %}
+      <div class="alert alert-danger mb-0" role="alert">환불 내역을 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.</div>
+      {% elif not refunds %}
       <p class="text-body-secondary mb-0">아직 환불 내역이 없습니다.</p>
+      {% else %}
+      <ul class="list-group">
+        {% for refund in refunds %}
+        <li class="list-group-item">
+          <div class="mb-1">{{ refund_badge(refund.status) }}</div>
+          <dl class="row small mb-0">
+            <dt class="col-4 col-sm-3">신청일</dt>
+            <dd class="col-8 col-sm-9">{{ refund.created_at.strftime("%Y-%m-%d") }}</dd>
+            <dt class="col-4 col-sm-3">주문번호</dt>
+            <dd class="col-8 col-sm-9 text-break">{{ refund.order.order_number if refund.order else "-" }}</dd>
+            <dt class="col-4 col-sm-3">환불 금액</dt>
+            <dd class="col-8 col-sm-9 mb-0">{% if refund.status == "requested" and not refund.amount %}미확정{% else %}{{ "{:,.0f}".format(refund.amount) }}원{% endif %}</dd>
+          </dl>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
     </div>
   </div>
   <a class="btn btn-dark mt-3" href="{{ url_for('shop.index') }}">홈으로 이동</a>

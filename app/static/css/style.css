@@ -23,6 +23,8 @@ a { color: inherit; text-decoration: none; }
 .brand span { color: var(--accent); }
 .nav-link { font-size: .82rem; font-weight: 600; }
 .cart-count { color: var(--accent); margin-left: .2rem; }
+/* 환불 검토중 배지: Bootstrap 기본 배지에 없는 주황색 */
+.badge-orange { background-color: var(--bs-orange); color: #000; }
 
 .hero {
   color: #fff;

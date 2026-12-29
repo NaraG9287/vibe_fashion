@@ -1,3 +1,5 @@
+import base64
+import json
 import tempfile
 import time
 import unittest
@@ -388,6 +390,186 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertIn("/auth/login?error=login_required", response.location)
         self.supabase.table.assert_not_called()
+
+    def prepare_password_change(self, method="email", identities=None):
+        response = self.auth_response()
+        response.user.identities = identities or []
+        self.supabase.auth.sign_in_with_password.return_value = response
+        self.supabase.auth.exchange_code_for_session.return_value = response
+        self.supabase.auth.set_session.return_value = response
+        if method == "email":
+            self.client.post("/auth/login", data={
+                "email": "member@example.com", "password": "old-password",
+            })
+        else:
+            with self.client.session_transaction() as flask_session:
+                flask_session.update(social_code_verifier="verifier", social_login_method=method)
+            self.client.get("/auth/callback?code=auth-code")
+        self.supabase.auth.sign_in_with_password.reset_mock()
+        page = self.client.get("/mypage")
+        with self.client.session_transaction() as flask_session:
+            token = flask_session.get("password_change_csrf", "")
+        return page, {
+            "csrf_token": token,
+            "current_password": "old-password",
+            "new_password": "new-password",
+            "confirm_password": "new-password",
+        }
+
+    def test_password_change_form_only_for_email_identity(self):
+        for method, identities, visible in (
+            ("email", [], True),
+            ("kakao", [SimpleNamespace(provider="kakao")], False),
+            ("microsoft", [SimpleNamespace(provider="azure")], False),
+            ("kakao", [SimpleNamespace(provider="email")], True),
+        ):
+            with self.subTest(method=method, visible=visible):
+                page, data = self.prepare_password_change(method, identities)
+                html = page.get_data(as_text=True)
+                self.assertEqual('action="/mypage/change-password"' in html, visible)
+                if visible:
+                    self.assertLess(html.index("정보 수정 기능은 준비 중입니다"), html.index("비밀번호 변경"))
+                    self.assertIn('name="current_password"', html)
+                    self.assertIn('name="new_password"', html)
+                    self.assertIn('name="confirm_password"', html)
+                    self.assertTrue(data["csrf_token"])
+                else:
+                    response = self.client.post("/mypage/change-password", data=data)
+                    self.assertIn("error=password_change_forbidden", response.location)
+                    self.supabase.auth.sign_in_with_password.assert_not_called()
+
+    def test_password_change_reauthenticates_and_stores_updated_session(self):
+        _, data = self.prepare_password_change()
+        updated_session = self.auth_response().session
+        updated_session.access_token = "new-access"
+        updated_session.refresh_token = "new-refresh"
+        self.supabase.auth.get_session.return_value = updated_session
+        response = self.client.post("/mypage/change-password", data=data)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/mypage?success=password_change_success")
+        self.supabase.auth.sign_in_with_password.assert_called_once_with({
+            "email": "member@example.com", "password": "old-password",
+        })
+        self.supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+        self.supabase.auth.set_session.assert_called_once_with("access-token", "refresh-token")
+        self.supabase.auth.update_user.assert_called_once_with({"password": "new-password"})
+        self.supabase.auth.admin.update_user_by_id.assert_not_called()
+        with self.client.session_transaction() as flask_session:
+            self.assertEqual(flask_session["access_token"], "new-access")
+            self.assertEqual(flask_session["refresh_token"], "new-refresh")
+            self.assertNotIn("password_change_csrf", flask_session)
+        html = self.client.get(response.location).get_data(as_text=True)
+        self.assertIn("비밀번호가 변경되었습니다", html)
+        self.assertIn('class="alert alert-success"', html)
+
+    def test_password_change_rejects_bad_csrf_and_mismatched_confirmation(self):
+        _, data = self.prepare_password_change()
+        for updates, error in (
+            ({"csrf_token": "틀림"}, "password_change_csrf"),
+            ({"confirm_password": "different"}, "password_change_confirmation"),
+            ({"current_password": ""}, "password_change_fields"),
+        ):
+            with self.subTest(error=error):
+                response = self.client.post("/mypage/change-password", data={**data, **updates})
+                self.assertIn(f"error={error}", response.location)
+                self.assertIn('class="alert alert-danger"', self.client.get(response.location).get_data(as_text=True))
+        self.supabase.auth.sign_in_with_password.assert_not_called()
+        self.supabase.auth.update_user.assert_not_called()
+
+    def test_password_change_handles_incorrect_current_and_same_password(self):
+        _, data = self.prepare_password_change()
+        self.supabase.auth.sign_in_with_password.side_effect = AuthApiError(
+            "Invalid login credentials", 400, "invalid_credentials"
+        )
+        response = self.client.post("/mypage/change-password", data=data)
+        self.assertIn("현재 비밀번호가 일치하지 않습니다", self.client.get(response.location).get_data(as_text=True))
+        self.supabase.auth.sign_in_with_password.side_effect = None
+        response = self.client.post("/mypage/change-password", data={
+            **data, "new_password": "old-password", "confirm_password": "old-password",
+        })
+        self.assertIn("새로운 비밀번호가 현재 비밀번호와 동일합니다", self.client.get(response.location).get_data(as_text=True))
+        self.supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+        self.supabase.auth.update_user.assert_not_called()
+
+    def test_password_change_handles_weak_password_and_wrong_user(self):
+        _, data = self.prepare_password_change()
+        self.supabase.auth.update_user.side_effect = AuthApiError("weak", 422, "weak_password")
+        response = self.client.post("/mypage/change-password", data=data)
+        self.assertIn("비밀번호가 안전하지 않습니다", self.client.get(response.location).get_data(as_text=True))
+        self.supabase.auth.sign_out.assert_called_once_with({"scope": "local"})
+        self.supabase.auth.update_user.reset_mock(side_effect=True)
+        other = self.auth_response()
+        other.user.id = "other-user"
+        self.supabase.auth.sign_in_with_password.return_value = other
+        with self.assertLogs("app", level="ERROR"):
+            response = self.client.post("/mypage/change-password", data=data)
+        self.assertIn("error=password_change_failed", response.location)
+        self.supabase.auth.update_user.assert_not_called()
+
+    def test_password_change_requires_login(self):
+        response = self.client.post("/mypage/change-password")
+        self.assertIn("error=login_required", response.location)
+        self.supabase.auth.sign_in_with_password.assert_not_called()
+
+    def test_password_change_reports_service_failure_without_logging_passwords(self):
+        _, data = self.prepare_password_change()
+        self.supabase.auth.update_user.side_effect = AuthApiError(
+            "old-password new-password", 500, "unexpected_failure"
+        )
+        with self.assertLogs("app", level="ERROR") as logs:
+            response = self.client.post("/mypage/change-password", data=data)
+        self.assertIn("error=password_change_failed", response.location)
+        self.assertNotIn("old-password", "\n".join(logs.output))
+        self.assertNotIn("new-password", "\n".join(logs.output))
+
+    def test_password_change_uses_original_user_jwt_with_real_supabase_client(self):
+        def fake_jwt(subject):
+            def part(value):
+                return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+            return f'{part({"alg": "HS256"})}.{part({"sub": subject, "exp": int(time.time()) + 3600})}.c2ln'
+
+        original_jwt = fake_jwt("user-1")
+        reauth_jwt = fake_jwt("reauthenticated-user-1")
+        user = {
+            "id": "user-1", "aud": "authenticated", "email": "member@example.com",
+            "app_metadata": {}, "user_metadata": {}, "created_at": "2025-01-01T00:00:00Z",
+        }
+        requests = []
+
+        def respond(request):
+            requests.append((request.method, request.url.path, request.headers.get("authorization")))
+            if request.url.path == "/auth/v1/token":
+                return httpx.Response(200, json={
+                    "access_token": reauth_jwt, "token_type": "bearer", "expires_in": 3600,
+                    "refresh_token": "reauth-refresh", "user": user,
+                })
+            if request.url.path == "/auth/v1/logout":
+                return httpx.Response(204)
+            if request.url.path == "/auth/v1/user":
+                return httpx.Response(200, json=user)
+            raise AssertionError(f"예상하지 못한 요청: {request.method} {request.url.path}")
+
+        def real_client(url, key, options=None):
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(
+                user_id="user-1", email="member@example.com", has_email_identity=True,
+                access_token=original_jwt, refresh_token="original-refresh",
+                expires_at=int(time.time()) + 3600, password_change_csrf="csrf",
+            )
+        with patch("app.routes.auth.create_client", side_effect=real_client):
+            response = self.client.post("/mypage/change-password", data={
+                "csrf_token": "csrf", "current_password": "old-password",
+                "new_password": "new-password", "confirm_password": "new-password",
+            })
+        self.assertEqual(response.location, "/mypage?success=password_change_success")
+        self.assertIn(("POST", "/auth/v1/logout", f"Bearer {reauth_jwt}"), requests)
+        self.assertIn(("PUT", "/auth/v1/user", f"Bearer {original_jwt}"), requests)
+        with self.client.session_transaction() as flask_session:
+            self.assertEqual(flask_session["access_token"], original_jwt)
 
     def test_mypage_queries_current_profile_and_displays_tabs(self):
         with self.client.session_transaction() as flask_session:

@@ -1,6 +1,7 @@
 """이메일 기반 인증 라우트."""
 
 import os
+import secrets
 import time
 from functools import wraps
 from typing import Callable, Literal, TypeVar
@@ -50,6 +51,14 @@ MESSAGES = {
     "signup_validation_failed": "회원가입 요청이 거부되었습니다. 이메일·비밀번호와 Supabase의 허용 리디렉션 주소를 확인해 주세요.",
     "password_reset_email_sent": "비밀번호 재설정 안내 메일을 요청했습니다. 메일함을 확인해 주세요.",
     "password_reset_success": "비밀번호가 변경되었습니다. 새 비밀번호로 로그인해 주세요.",
+    "password_change_success": "비밀번호가 변경되었습니다",
+    "password_change_failed": "비밀번호를 변경하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+    "password_change_forbidden": "이메일 인증 계정에서만 비밀번호를 변경할 수 있습니다.",
+    "password_change_fields": "현재 비밀번호와 새 비밀번호를 모두 입력해 주세요.",
+    "password_change_confirmation": "새 비밀번호 확인이 일치하지 않습니다.",
+    "password_change_current": "현재 비밀번호가 일치하지 않습니다",
+    "password_change_same": "새로운 비밀번호가 현재 비밀번호와 동일합니다",
+    "password_change_csrf": "요청을 확인할 수 없습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.",
     "signup_email_sent": "인증 메일을 보냈습니다. 메일함에서 인증을 완료해 주세요.",
 }
 
@@ -126,7 +135,14 @@ def _log_auth_error(exc: Exception, operation: str = "인증 요청") -> None:
     )
 
 
-def _store_login(response, login_method: str) -> bool:
+def _discard_password_check_session(supabase) -> None:
+    try:
+        supabase.auth.sign_out({"scope": "local"})
+    except (AuthError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        _log_auth_error(exc, "비밀번호 확인 세션 종료")
+
+
+def _store_login(response, login_method: str, password_authenticated: bool = False) -> bool:
     user = getattr(response, "user", None)
     auth_session = getattr(response, "session", None)
     user_id = getattr(user, "id", None)
@@ -140,6 +156,11 @@ def _store_login(response, login_method: str) -> bool:
     session["user_id"] = str(user_id)
     session["email"] = getattr(user, "email", None)
     session["login_method"] = login_method
+    identities = getattr(user, "identities", None) or []
+    session["has_email_identity"] = password_authenticated or any(
+        (identity.get("provider") if isinstance(identity, dict) else getattr(identity, "provider", None)) == "email"
+        for identity in identities
+    )
     session["access_token"] = access_token
     session["refresh_token"] = refresh_token
     session["expires_at"] = expires_at
@@ -222,7 +243,7 @@ def login():
         _log_auth_error(exc)
         return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
 
-    if not _store_login(response, "email"):
+    if not _store_login(response, "email", password_authenticated=True):
         current_app.logger.error("Supabase 로그인 응답에 세션 정보가 없습니다.")
         return redirect(url_for("auth.login", error="auth_unavailable"), code=303)
     return redirect(
@@ -488,8 +509,122 @@ def mypage():
         ), 404
 
     method = session.pop("social_login_success", None)
+    has_email_identity = session.get("has_email_identity", False)
+    if has_email_identity and not session.get("password_change_csrf"):
+        session["password_change_csrf"] = secrets.token_urlsafe(32)
     return _render(
         "auth/mypage.html",
         profile=profiles[0],
         social_success_message=MESSAGES.get(f"{method}_login_success"),
+        has_email_identity=has_email_identity,
+        password_change_csrf=session.get("password_change_csrf"),
     )
+
+
+@auth.post("/mypage/change-password")
+@login_required
+def change_password():
+    if not session.get("has_email_identity", False):
+        return redirect(url_for("auth.mypage", error="password_change_forbidden"), code=303)
+
+    csrf_token = request.form.get("csrf_token", "")
+    expected_token = session.get("password_change_csrf", "")
+    if not expected_token or not secrets.compare_digest(csrf_token.encode(), expected_token.encode()):
+        return redirect(url_for("auth.mypage", error="password_change_csrf"), code=303)
+
+    current_password = request.form.get("current_password", "")
+    new_password = request.form.get("new_password", "")
+    confirmation = request.form.get("confirm_password", "")
+    if not current_password or not new_password or not confirmation:
+        return redirect(url_for("auth.mypage", error="password_change_fields"), code=303)
+    if new_password != confirmation:
+        return redirect(url_for("auth.mypage", error="password_change_confirmation"), code=303)
+    if not session.get("email"):
+        current_app.logger.error("비밀번호 변경에 필요한 사용자 이메일이 없습니다.")
+        return redirect(url_for("auth.mypage", error="password_change_failed"), code=303)
+
+    try:
+        supabase = _client(ClientOptions(
+            auto_refresh_token=False, persist_session=False, storage=SyncMemoryStorage()
+        ))
+        response = supabase.auth.sign_in_with_password({
+            "email": session["email"],
+            "password": current_password,
+        })
+    except AuthError as exc:
+        if getattr(exc, "code", None) == "invalid_credentials":
+            return redirect(url_for("auth.mypage", error="password_change_current"), code=303)
+        _log_auth_error(exc, "비밀번호 확인")
+        return redirect(url_for("auth.mypage", error="password_change_failed"), code=303)
+    except (HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        _log_auth_error(exc, "비밀번호 확인")
+        return redirect(url_for("auth.mypage", error="password_change_failed"), code=303)
+
+    user = getattr(response, "user", None)
+    auth_session = getattr(response, "session", None)
+    access_token = getattr(auth_session, "access_token", None)
+    refresh_token = getattr(auth_session, "refresh_token", None)
+    expires_at = getattr(auth_session, "expires_at", None)
+    if (
+        str(getattr(user, "id", "")) != session["user_id"]
+        or not access_token
+        or not refresh_token
+        or not isinstance(expires_at, (int, float))
+        or expires_at <= time.time()
+    ):
+        current_app.logger.error("비밀번호 확인 응답의 사용자 또는 세션 정보가 올바르지 않습니다.")
+        if access_token and refresh_token:
+            _discard_password_check_session(supabase)
+        return redirect(url_for("auth.mypage", error="password_change_failed"), code=303)
+
+    if new_password == current_password:
+        _discard_password_check_session(supabase)
+        return redirect(url_for("auth.mypage", error="password_change_same"), code=303)
+
+    _discard_password_check_session(supabase)
+    try:
+        user_client = _client(ClientOptions(
+            auto_refresh_token=False, persist_session=False, storage=SyncMemoryStorage()
+        ))
+        restored = user_client.auth.set_session(session["access_token"], session["refresh_token"])
+        restored_session = getattr(restored, "session", None)
+        restored_user = getattr(restored, "user", None)
+        access_token = getattr(restored_session, "access_token", None)
+        refresh_token = getattr(restored_session, "refresh_token", None)
+        expires_at = getattr(restored_session, "expires_at", None)
+        if (
+            str(getattr(restored_user, "id", "")) != session["user_id"]
+            or not access_token
+            or not refresh_token
+            or not isinstance(expires_at, (int, float))
+            or expires_at <= time.time()
+        ):
+            raise ValueError("복원된 사용자 세션 정보가 올바르지 않습니다.")
+        session.update(access_token=access_token, refresh_token=refresh_token, expires_at=expires_at)
+        user_client.auth.update_user({"password": new_password})
+    except AuthError as exc:
+        if getattr(exc, "code", None) == "weak_password":
+            return redirect(url_for("auth.mypage", error="signup_weak_password"), code=303)
+        if getattr(exc, "code", None) == "same_password":
+            return redirect(url_for("auth.mypage", error="password_change_same"), code=303)
+        _log_auth_error(exc, "비밀번호 변경")
+        return redirect(url_for("auth.mypage", error="password_change_failed"), code=303)
+    except (HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        _log_auth_error(exc, "비밀번호 변경")
+        return redirect(url_for("auth.mypage", error="password_change_failed"), code=303)
+
+    try:
+        updated_session = user_client.auth.get_session()
+        access_token = getattr(updated_session, "access_token", None)
+        refresh_token = getattr(updated_session, "refresh_token", None)
+        expires_at = getattr(updated_session, "expires_at", None)
+        if not access_token or not refresh_token or not isinstance(expires_at, (int, float)) or expires_at <= time.time():
+            raise ValueError("변경 후 세션 정보가 올바르지 않습니다.")
+    except (AuthError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        _log_auth_error(exc, "비밀번호 변경 후 세션 확인")
+        session.clear()
+        return redirect(url_for("auth.login", success="password_reset_success"), code=303)
+
+    session.update(access_token=access_token, refresh_token=refresh_token, expires_at=expires_at)
+    session.pop("password_change_csrf", None)
+    return redirect(url_for("auth.mypage", success="password_change_success"), code=303)

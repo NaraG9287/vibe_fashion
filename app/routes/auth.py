@@ -7,6 +7,7 @@ from typing import Callable, Literal, TypeVar
 
 from flask import Blueprint, current_app, g, redirect, render_template, request, session, url_for
 from httpx import HTTPError, InvalidURL
+from postgrest.exceptions import APIError
 from supabase import ClientOptions, create_client
 from supabase._sync.client import SupabaseException
 from supabase_auth._sync.storage import SyncMemoryStorage
@@ -463,5 +464,32 @@ def reset_password():
 @auth.get("/mypage")
 @login_required
 def mypage():
+    try:
+        profiles = (
+            g.supabase.table("profiles")
+            .select("full_name,email,phone")
+            .eq("id", session["user_id"])
+            .limit(1)
+            .execute()
+            .data
+        )
+    except (APIError, HTTPError, InvalidURL, SupabaseException) as exc:
+        _log_auth_error(exc, "프로필 조회")
+        return _render(
+            "auth/mypage.html",
+            profile=None,
+            profile_error="프로필을 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.",
+        ), 503
+    if not profiles:
+        return _render(
+            "auth/mypage.html",
+            profile=None,
+            profile_error="프로필을 찾을 수 없거나 접근 권한이 없습니다.",
+        ), 404
+
     method = session.pop("social_login_success", None)
-    return _render("auth/mypage.html", social_success_message=MESSAGES.get(f"{method}_login_success"))
+    return _render(
+        "auth/mypage.html",
+        profile=profiles[0],
+        social_success_message=MESSAGES.get(f"{method}_login_success"),
+    )

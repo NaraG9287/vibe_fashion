@@ -5,7 +5,51 @@
   <h1 class="h2 mb-4">마이페이지</h1>
   {% if success_message %}<div class="alert alert-success" role="alert">{{ success_message }}</div>{% endif %}
   {% if social_success_message %}<div class="alert alert-success" role="alert">{{ social_success_message }}</div>{% endif %}
-  <p>로그인되었습니다.</p>
+  <ul class="nav nav-tabs" id="mypage-tabs" role="tablist">
+    <li class="nav-item" role="presentation">
+      <button class="nav-link active" id="profile-tab" data-bs-toggle="tab" data-bs-target="#profile-panel" type="button" role="tab" aria-controls="profile-panel" aria-selected="true">내 정보</button>
+    </li>
+    <li class="nav-item" role="presentation">
+      <button class="nav-link" id="orders-tab" data-bs-toggle="tab" data-bs-target="#orders-panel" type="button" role="tab" aria-controls="orders-panel" aria-selected="false">주문 내역</button>
+    </li>
+    <li class="nav-item" role="presentation">
+      <button class="nav-link" id="refunds-tab" data-bs-toggle="tab" data-bs-target="#refunds-panel" type="button" role="tab" aria-controls="refunds-panel" aria-selected="false">환불 내역</button>
+    </li>
+  </ul>
+  <div class="tab-content py-4">
+    <div class="tab-pane fade show active" id="profile-panel" role="tabpanel" aria-labelledby="profile-tab" tabindex="0">
+      {% if profile_error %}
+      <div class="alert alert-danger" role="alert">{{ profile_error }}</div>
+      {% else %}
+      <dl class="row">
+        <dt class="col-sm-3">이름</dt><dd class="col-sm-9">{{ profile.full_name or "미등록" }}</dd>
+        <dt class="col-sm-3">이메일</dt><dd class="col-sm-9">{{ profile.email or "미등록" }}</dd>
+        <dt class="col-sm-3">전화번호</dt><dd class="col-sm-9">{{ profile.phone or "미등록" }}</dd>
+      </dl>
+      <form method="post">
+        <fieldset disabled>
+          <div class="mb-3">
+            <label for="full-name" class="form-label">이름 수정</label>
+            <input id="full-name" name="full_name" type="text" class="form-control" value="{{ profile.full_name or '' }}" autocomplete="name">
+          </div>
+          <div class="mb-3">
+            <label for="phone" class="form-label">전화번호 수정</label>
+            <input id="phone" name="phone" type="tel" class="form-control" value="{{ profile.phone or '' }}" autocomplete="tel">
+          </div>
+          <button type="submit" class="btn btn-dark">정보 수정</button>
+        </fieldset>
+        <p class="form-text">정보 수정 기능은 준비 중입니다.</p>
+      </form>
+      {% endif %}
+    </div>
+    <div class="tab-pane fade" id="orders-panel" role="tabpanel" aria-labelledby="orders-tab" tabindex="0">
+      <p class="text-body-secondary mb-0">아직 주문 내역이 없습니다.</p>
+    </div>
+    <div class="tab-pane fade" id="refunds-panel" role="tabpanel" aria-labelledby="refunds-tab" tabindex="0">
+      <p class="text-body-secondary mb-0">아직 환불 내역이 없습니다.</p>
+    </div>
+  </div>
   <a class="btn btn-dark mt-3" href="{{ url_for('shop.index') }}">홈으로 이동</a>
 </section>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js"></script>
 {% endblock %}

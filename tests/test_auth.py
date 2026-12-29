@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from flask import g
+from postgrest.exceptions import APIError
 from supabase import create_client
 from supabase_auth.errors import AuthApiError
 
@@ -28,6 +29,10 @@ class AuthTest(unittest.TestCase):
         self.create_client = patch("app.routes.auth.create_client").start()
         self.addCleanup(patch.stopall)
         self.supabase = self.create_client.return_value
+        self.profile_query = self.supabase.table.return_value.select.return_value.eq.return_value.limit.return_value
+        self.profile_query.execute.return_value.data = [{
+            "full_name": "홍길동", "email": "member@example.com", "phone": "010-1234-5678",
+        }]
         app = create_app()
         app.config.update(TESTING=True, SECRET_KEY="test-key")
         @app.get("/test-user-data")
@@ -382,6 +387,80 @@ class AuthTest(unittest.TestCase):
         response = self.client.get("/mypage")
         self.assertEqual(response.status_code, 302)
         self.assertIn("/auth/login?error=login_required", response.location)
+        self.supabase.table.assert_not_called()
+
+    def test_mypage_queries_current_profile_and_displays_tabs(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 200)
+        self.supabase.table.assert_called_once_with("profiles")
+        select = self.supabase.table.return_value.select
+        select.assert_called_once_with("full_name,email,phone")
+        select.return_value.eq.assert_called_once_with("id", "user-1")
+        select.return_value.eq.return_value.limit.assert_called_once_with(1)
+        options = self.create_client.call_args.kwargs["options"]
+        self.assertEqual(options.headers["Authorization"], "Bearer access-token")
+        html = response.get_data(as_text=True)
+        for expected in (
+            "내 정보", "주문 내역", "환불 내역", "홍길동", "member@example.com",
+            "010-1234-5678", "아직 주문 내역이 없습니다", "아직 환불 내역이 없습니다",
+            'class="nav nav-tabs', 'data-bs-toggle="tab"', 'name="full_name"',
+            'name="phone"', "정보 수정 기능은 준비 중입니다",
+            "<fieldset disabled>",
+        ):
+            self.assertIn(expected, html)
+        self.assertNotIn("이 페이지는 실습이 진행되며 내용이 채워집니다", html)
+
+    def test_mypage_reports_missing_or_inaccessible_profile(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        self.profile_query.execute.return_value.data = []
+        response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("프로필을 찾을 수 없거나 접근 권한이 없습니다", response.get_data(as_text=True))
+
+    def test_mypage_reports_profile_query_failure_without_logging_token(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        self.profile_query.execute.side_effect = APIError({
+            "message": "access-token", "code": "42501", "hint": None, "details": None,
+        })
+        with self.assertLogs("app", level="ERROR") as logs:
+            response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("프로필을 불러올 수 없습니다", response.get_data(as_text=True))
+        self.assertNotIn("access-token", "\n".join(logs.output))
+
+    def test_mypage_sends_each_users_token_and_profile_filter(self):
+        requests = []
+
+        def respond(request):
+            requests.append((request.headers["authorization"], request.url.params["id"]))
+            return httpx.Response(200, json=[{
+                "full_name": "이름", "email": None, "phone": None,
+            }])
+
+        def real_client(url, key, options=None):
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        other_client = self.app.test_client()
+        for client, user, token in (
+            (self.client, "user-1", "jwt-1"), (other_client, "user-2", "jwt-2")
+        ):
+            with client.session_transaction() as flask_session:
+                flask_session.update(user_id=user, access_token=token,
+                                     refresh_token="refresh", expires_at=time.time() + 3600)
+        with patch("app.routes.auth.create_client", side_effect=real_client):
+            for client in (self.client, other_client):
+                response = client.get("/mypage")
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("미등록", response.get_data(as_text=True))
+        self.assertEqual(requests, [("Bearer jwt-1", "eq.user-1"), ("Bearer jwt-2", "eq.user-2")])
 
     def test_expired_session_refreshes_and_updates_server_storage(self):
         with self.client.session_transaction() as flask_session:

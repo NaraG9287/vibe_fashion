@@ -4,6 +4,7 @@ import os
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from functools import wraps
 from typing import Callable, Literal, TypeVar
 
@@ -63,6 +64,7 @@ MESSAGES = {
     "password_change_current": "현재 비밀번호가 일치하지 않습니다",
     "password_change_same": "새로운 비밀번호가 현재 비밀번호와 동일합니다",
     "password_change_csrf": "요청을 확인할 수 없습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.",
+    "refund_success": "환불 신청이 완료되었습니다.",
     "signup_email_sent": "인증 메일을 보냈습니다. 메일함에서 인증을 완료해 주세요.",
 }
 
@@ -535,21 +537,41 @@ def mypage():
     has_email_identity = session.get("has_email_identity", False)
     if has_email_identity and not session.get("password_change_csrf"):
         session["password_change_csrf"] = secrets.token_urlsafe(32)
+    if not session.get("refund_csrf"):
+        session["refund_csrf"] = secrets.token_urlsafe(32)
+    orders = _user_history(
+        "orders",
+        "id,order_number,created_at,total_amount,shipping_fee,status,"
+        "items:order_items(product_name,color,size,quantity,price)",
+        "주문 내역 조회",
+    )
+    refunds = _user_history(
+        "refunds",
+        "id,order_id,category,reason,created_at,amount,status,order:orders(order_number,status)",
+        "환불 내역 조회",
+    )
+    for order in orders or []:
+        if order["items"]:
+            order["refund_subtotal"] = format(
+                sum(Decimal(str(item["price"])) * item["quantity"] for item in order["items"]),
+                "f",
+            )
+            order["refund_shipping"] = format(Decimal(str(order["shipping_fee"])), "f")
+    pending_refunds = {
+        str(refund["order_id"]): refund
+        for refund in refunds or []
+        if refund["status"] == "requested"
+    }
     return _render(
         "auth/mypage.html",
         profile=profiles[0],
-        orders=_user_history(
-            "orders",
-            "id,order_number,created_at,total_amount,status,"
-            "items:order_items(product_name,color,size,quantity,price)",
-            "주문 내역 조회",
-        ),
-        refunds=_user_history(
-            "refunds", "id,created_at,amount,status,order:orders(order_number)", "환불 내역 조회"
-        ),
+        orders=orders,
+        refunds=refunds,
+        pending_refunds=pending_refunds,
         social_success_message=MESSAGES.get(f"{method}_login_success"),
         has_email_identity=has_email_identity,
         password_change_csrf=session.get("password_change_csrf"),
+        refund_csrf=session["refund_csrf"],
     )
 
 

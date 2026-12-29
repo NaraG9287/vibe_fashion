@@ -37,7 +37,11 @@ Flask 세션에는 Supabase 토큰이 포함되므로, `SESSION_FILE_DIR`을 소
 
 로그인 토큰과 만료 시간은 서버 세션에만 저장하며 브라우저에는 HttpOnly, SameSite=Lax 세션 식별자 쿠키만 전달합니다. `SITE_URL`이 HTTPS이면 Secure도 적용됩니다. 인증된 요청에는 사용자 JWT와 publishable key를 사용하는 독립적인 Supabase 클라이언트를 준비하고, 만료가 임박하면 refresh token을 갱신합니다. 갱신에 실패하면 서버 세션을 삭제하고 재로그인을 안내합니다. 파일 저장소에는 토큰이 암호화되지 않은 채 저장되므로 운영체제의 접근 권한과 백업을 보호하세요. 특히 Windows에서는 세션 디렉터리와 파일의 ACL을 앱 실행 계정으로 제한해야 합니다.
 
-마이페이지는 요청별 `g.supabase`로 로그인 사용자의 `profiles` 행을 조회하므로 해당 사용자의 조회를 허용하는 RLS 정책이 필요합니다. 이름·전화번호 수정 폼은 표시만 하며 저장 기능은 아직 없습니다. 주문 내역 탭은 로그인 사용자의 `orders`를 최신순으로 조회하고 `order_items`를 아코디언으로 표시합니다. 일시는 한국 시간이며, `delivered` 주문의 "환불 신청" 버튼은 아직 비활성 상태입니다. 환불 탭은 `refunds`를 주문번호와 함께 최신순으로 조회해 신청일·환불 금액·처리 상태를 표시합니다. 로그인 사용자의 장바구니 추가·조회·삭제는 사용자 JWT로 `carts` 테이블을 사용합니다. `profile_id`, `product_id`, `option_id`, `quantity` 컬럼과 `(profile_id, option_id)` 고유 제약 조건, 사용자별 SELECT·INSERT·UPDATE·DELETE RLS 정책이 필요합니다. `POST /order/create`는 사용자 JWT로 본인 장바구니의 현재 상품·옵션을 확인한 뒤 `orders`와 `order_items`에 주문 및 가격 스냅샷을 저장합니다. 주문은 `pending`, 주문 금액은 기본값 0으로 생성됩니다(더미 결제는 아래 참고). 배송 메모는 `orders.shipping_memo`에 저장합니다. 사용자별 주문 INSERT RLS 정책, 본인 주문에 연결된 주문 항목 INSERT RLS 정책, 두 테이블의 컬럼 INSERT 권한이 필요합니다. 주문 항목 저장에 실패하면 본인의 항목 없는 `pending` 주문만 삭제합니다. `shipping_memo` 컬럼과 INSERT 권한, 빈 주문 삭제 권한·정책은 [마이그레이션](./supabase/migrations/)에서 추가하며, 나머지 테이블과 RLS 정책은 이 저장소에서 생성하지 않습니다.
+마이페이지는 요청별 `g.supabase`로 로그인 사용자의 `profiles` 행을 조회하므로 해당 사용자의 조회를 허용하는 RLS 정책이 필요합니다. 이름·전화번호 수정 폼은 표시만 하며 저장 기능은 아직 없습니다. 주문 내역 탭은 로그인 사용자의 `orders`를 최신순으로 조회하고 `order_items`를 아코디언으로 표시합니다. 일시는 한국 시간입니다. 환불 탭은 `refunds`를 주문번호와 함께 최신순으로 조회해 신청일·환불 금액·처리 상태를 표시합니다. 로그인 사용자의 장바구니 추가·조회·삭제는 사용자 JWT로 `carts` 테이블을 사용합니다. `profile_id`, `product_id`, `option_id`, `quantity` 컬럼과 `(profile_id, option_id)` 고유 제약 조건, 사용자별 SELECT·INSERT·UPDATE·DELETE RLS 정책이 필요합니다. `POST /order/create`는 사용자 JWT로 본인 장바구니의 현재 상품·옵션을 확인한 뒤 `orders`와 `order_items`에 주문 및 가격 스냅샷을 저장합니다. 주문은 `pending`, 주문 금액은 기본값 0으로 생성됩니다(더미 결제는 아래 참고). 배송 메모는 `orders.shipping_memo`에 저장합니다. 사용자별 주문 INSERT RLS 정책, 본인 주문에 연결된 주문 항목 INSERT RLS 정책, 두 테이블의 컬럼 INSERT 권한이 필요합니다. 주문 항목 저장에 실패하면 본인의 항목 없는 `pending` 주문만 삭제합니다. `shipping_memo` 컬럼과 INSERT 권한, 빈 주문 삭제 권한·정책은 [마이그레이션](./supabase/migrations/)에서 추가하며, 나머지 테이블과 RLS 정책은 이 저장소에서 생성하지 않습니다.
+
+배송 완료된 본인 주문은 마이페이지의 환불 신청 모달에서 사유를 입력하고 예상 금액을 확인할 수 있습니다. 상품 금액은 주문 당시 단가와 수량을 기준으로 전액 계산하고, 상품불량·배송오류는 배송비도 포함합니다. 신청은 사용자 JWT로 생성하고, `refund_order_atomic` RPC가 소유권과 상태를 재검증하여 금액과 주문 상태를 한 트랜잭션에서 저장합니다. 이 기능은 [환불 마이그레이션](./supabase/migrations/20261229123000_add_atomic_refund.sql)과 본인 주문·환불 내역 조회 RLS 정책이 필요합니다. 마이그레이션은 `refunds`의 일반 사용자 UPDATE·DELETE 권한을 제거합니다. 적용 전 기존 `requested` 중복 주문이 있는지 확인해야 합니다. 처리 실패 후 재신청하면 기존 신청의 사유를 그대로 사용합니다. 실제 결제 취소나 송금은 수행하지 않습니다.
+
+환불 마이그레이션을 부분 적용한 경우 같은 인덱스가 이미 있어도 다시 적용할 수 있습니다. 기존 인덱스가 주문별 `requested` 고유 인덱스가 아니면 오류로 중단하므로, 임의로 삭제하지 말고 정의를 확인하세요. SQL Editor에서 직접 적용한 경우 CLI 마이그레이션 이력은 별도로 맞춰야 합니다.
 
 로그인 사용자는 장바구니에서 수량을 변경할 수 있습니다. `PATCH /cart/<cart_id>`에 정수 `quantity`를 JSON으로 전달하면 현재 상품 판매가와 옵션 추가금을 반영한 `subtotal`을 반환합니다. 재고가 부족하면 변경하지 않고 오류를 반환합니다.
 
@@ -65,4 +69,5 @@ Gunicorn은 Windows를 지원하지 않으며 Linux 등 지원 환경에서 `gun
 
 ```powershell
 python -m unittest discover -s tests
+node --test tests\test_refund.js
 ```

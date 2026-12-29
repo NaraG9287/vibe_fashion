@@ -1,7 +1,9 @@
 """상품 목록과 데모 장바구니 페이지."""
 
+import math
 import os
 import re
+import secrets
 from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -13,6 +15,8 @@ from supabase import create_client
 from supabase._sync.client import SupabaseException
 
 shop = Blueprint("shop", __name__)
+
+REFUND_CATEGORIES = {"단순변심", "상품불량", "배송오류", "사이즈불일치", "기타"}
 
 
 class ProductLookupError(Exception):
@@ -845,6 +849,94 @@ def create_order():
             "order_number": order_number,
         }), 201
     return render_template("checkout.html", order_number=order_number), 201
+
+
+@shop.post("/order/<order_id>/refund")
+def request_refund(order_id):
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login", error="login_required"), code=303)
+    token = request.form.get("csrf_token", "")
+    expected = session.get("refund_csrf", "")
+    if not expected or not secrets.compare_digest(token.encode(), expected.encode()):
+        abort(403, description="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요.")
+    try:
+        order_id = str(UUID(order_id))
+    except ValueError:
+        abort(404, description="주문을 찾을 수 없습니다.")
+    category = request.form.get("category", "")
+    reason = request.form.get("reason", "").strip()
+    if category not in REFUND_CATEGORIES or not reason or len(reason) > 1000:
+        abort(400, description="환불 사유와 상세 사유를 올바르게 입력해 주세요.")
+
+    stage = "주문 조회"
+    try:
+        orders = (
+            g.supabase.table("orders").select("id,status")
+            .eq("id", order_id).eq("profile_id", session["user_id"]).execute().data
+        )
+        if len(orders) != 1:
+            abort(404, description="주문을 찾을 수 없습니다.")
+        if orders[0]["status"] != "delivered":
+            abort(409, description="배송 완료된 주문만 환불 신청할 수 있습니다.")
+
+        def existing_refund():
+            return (
+                g.supabase.table("refunds").select("id")
+                .eq("order_id", order_id).eq("profile_id", session["user_id"])
+                .eq("status", "requested").execute().data
+            )
+
+        stage = "기존 신청 조회"
+        refunds = existing_refund()
+        if not refunds:
+            try:
+                stage = "환불 신청 저장"
+                g.supabase.table("refunds").insert({
+                    "profile_id": session["user_id"],
+                    "order_id": order_id,
+                    "category": category,
+                    "reason": reason,
+                }).execute()
+            except APIError as exc:
+                if exc.code != "23505":
+                    raise
+                stage = "중복 신청 확인"
+                if not existing_refund():
+                    raise
+
+        stage = "환불 처리 RPC"
+        result = g.supabase.rpc("refund_order_atomic", {"p_order_id": order_id}).execute().data
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        code = getattr(exc, "code", None)
+        if not isinstance(code, str) or not re.fullmatch(r"(?:[0-9A-Z]{5}|PGRST[0-9]{3})", code):
+            code = "-"
+        current_app.logger.error(
+            "환불 신청 처리 실패 (단계: %s, 오류 유형: %s, 오류 코드: %s)",
+            stage, type(exc).__name__, code,
+        )
+        abort(503, description="환불 신청을 완료하지 못했습니다. 다시 시도해 주세요.")
+
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        current_app.logger.error("환불 처리 RPC가 신청을 완료하지 못했습니다.")
+        abort(409, description="환불 신청을 완료하지 못했습니다. 주문 상태를 확인한 뒤 다시 시도해 주세요.")
+    amount = result.get("refunded_amount")
+    if (
+        type(amount) not in (int, float) or not math.isfinite(amount)
+        or amount < 0 or result.get("error_code") is not None
+    ):
+        current_app.logger.error("환불 처리 RPC 응답이 올바르지 않습니다.")
+        abort(503, description="환불 처리 결과를 확인하지 못했습니다. 마이페이지에서 확인해 주세요.")
+    session["refund_completed"] = True
+    return redirect(url_for("shop.refund_complete"), code=303)
+
+
+@shop.get("/order/refund/complete")
+def refund_complete():
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login", error="login_required"), code=303)
+    if not session.pop("refund_completed", False):
+        return redirect(url_for("auth.mypage"), code=303)
+    return render_template("refund_complete.html")
 
 
 @shop.get("/order/complete/<order_id>")

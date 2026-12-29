@@ -71,6 +71,7 @@ class ShopTest(unittest.TestCase):
         self.user_carts_table = MagicMock()
         self.orders_table = MagicMock()
         self.order_items_table = MagicMock()
+        self.refunds_table = MagicMock()
         self.user_option_query = self.user_options_table.select.return_value
         self.user_cart_query = self.user_carts_table.select.return_value
         self.user_supabase.table.side_effect = lambda table: {
@@ -78,6 +79,7 @@ class ShopTest(unittest.TestCase):
             "carts": self.user_carts_table,
             "orders": self.orders_table,
             "order_items": self.order_items_table,
+            "refunds": self.refunds_table,
         }[table]
         self.orders_table.insert.return_value.select.return_value.execute.return_value.data = [
             {"id": ORDER_ID},
@@ -102,6 +104,117 @@ class ShopTest(unittest.TestCase):
                 refresh_token="user-refresh-token",
                 expires_at=time.time() + 3600,
             )
+
+    def prepare_refund(self):
+        self.login_test_user()
+        with self.client.session_transaction() as session:
+            session["refund_csrf"] = "csrf"
+        order_query = self.orders_table.select.return_value
+        order_query.eq.return_value = order_query
+        order_query.execute.return_value.data = [{"id": ORDER_ID, "status": "delivered"}]
+        refund_query = self.refunds_table.select.return_value
+        refund_query.eq.return_value = refund_query
+        refund_query.execute.return_value.data = []
+        self.user_supabase.rpc.return_value.execute.return_value.data = {
+            "ok": True, "refunded_amount": 23000, "error_code": None,
+        }
+        return order_query, refund_query
+
+    def post_refund(self, **overrides):
+        data = {"csrf_token": "csrf", "category": "상품불량", "reason": "손상됨"}
+        data.update(overrides)
+        return self.client.post(f"/order/{ORDER_ID}/refund", data=data)
+
+    def test_refund_creates_only_allowed_fields_and_uses_user_rpc(self):
+        order_query, _ = self.prepare_refund()
+        response = self.post_refund()
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/order/refund/complete")
+        complete = self.client.get(response.location)
+        self.assertIn("환불이 신청되었습니다. 영업일 기준 3~5일 내 처리됩니다", complete.get_data(as_text=True))
+        self.assertIn('href="/mypage"', complete.get_data(as_text=True))
+        self.assertEqual(self.client.get(response.location).location, "/mypage")
+        order_query.eq.assert_any_call("profile_id", "user-1")
+        self.refunds_table.insert.assert_called_once_with({
+            "profile_id": "user-1", "order_id": ORDER_ID,
+            "category": "상품불량", "reason": "손상됨",
+        })
+        self.user_supabase.rpc.assert_called_once_with("refund_order_atomic", {"p_order_id": ORDER_ID})
+        options = self.auth_create_client.call_args.kwargs["options"]
+        self.assertEqual(options.headers["Authorization"], "Bearer user-access-token")
+        self.create_client.assert_not_called()
+
+    def test_refund_retries_existing_request_instead_of_inserting(self):
+        _, refund_query = self.prepare_refund()
+        refund_query.execute.return_value.data = [{"id": "existing"}]
+        self.assertEqual(self.post_refund().status_code, 303)
+        self.refunds_table.insert.assert_not_called()
+        self.user_supabase.rpc.assert_called_once()
+
+    def test_refund_recovers_from_concurrent_duplicate_insert(self):
+        from postgrest.exceptions import APIError
+
+        _, refund_query = self.prepare_refund()
+        refund_query.execute.side_effect = [
+            MagicMock(data=[]), MagicMock(data=[{"id": "existing"}]),
+        ]
+        self.refunds_table.insert.return_value.execute.side_effect = APIError({
+            "message": "duplicate", "code": "23505", "details": None, "hint": None,
+        })
+        self.assertEqual(self.post_refund().status_code, 303)
+        self.user_supabase.rpc.assert_called_once()
+
+    def test_refund_rejects_bad_inputs_unowned_and_ineligible_orders(self):
+        order_query, _ = self.prepare_refund()
+        for values in (
+            {"csrf_token": "wrong"}, {"category": "잘못됨"}, {"reason": "  "},
+            {"reason": "x" * 1001},
+        ):
+            with self.subTest(values=values):
+                self.assertIn(self.post_refund(**values).status_code, (400, 403))
+        order_query.execute.return_value.data = []
+        self.assertEqual(self.post_refund().status_code, 404)
+        order_query.execute.return_value.data = [{"id": ORDER_ID, "status": "paid"}]
+        self.assertEqual(self.post_refund().status_code, 409)
+        self.refunds_table.insert.assert_not_called()
+        self.user_supabase.rpc.assert_not_called()
+
+    def test_refund_requires_login_and_rejects_invalid_rpc_response(self):
+        self.assertEqual(self.post_refund().status_code, 303)
+        self.prepare_refund()
+        self.assertEqual(self.client.get("/order/refund/complete").location, "/mypage")
+        self.user_supabase.rpc.return_value.execute.return_value.data = {
+            "ok": True, "refunded_amount": None, "error_code": None,
+        }
+        self.assertEqual(self.post_refund().status_code, 503)
+        self.assertEqual(self.client.get("/order/refund/complete").location, "/mypage")
+
+    def test_refund_rpc_failure_does_not_report_success_and_retry_reuses_request(self):
+        _, refund_query = self.prepare_refund()
+        self.user_supabase.rpc.return_value.execute.side_effect = [
+            ConnectError("connection failed"),
+            MagicMock(data={"ok": False, "refunded_amount": None, "error_code": "missing_order_items"}),
+            MagicMock(data={"ok": True, "refunded_amount": 23000, "error_code": None}),
+        ]
+        self.assertEqual(self.post_refund().status_code, 503)
+        refund_query.execute.return_value.data = [{"id": "existing"}]
+        self.assertEqual(self.post_refund().status_code, 409)
+        self.assertEqual(self.post_refund().status_code, 303)
+        self.refunds_table.insert.assert_called_once()
+
+    def test_refund_api_error_logs_stage_and_code_without_sensitive_details(self):
+        from postgrest.exceptions import APIError
+
+        self.prepare_refund()
+        self.user_supabase.rpc.return_value.execute.side_effect = APIError({
+            "message": "secret access token", "code": "PGRST202", "details": None, "hint": None,
+        })
+        with self.assertLogs("app", level="ERROR") as logs:
+            response = self.post_refund()
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("환불 처리 RPC", logs.output[0])
+        self.assertIn("PGRST202", logs.output[0])
+        self.assertNotIn("secret access token", logs.output[0])
 
     def test_home_displays_featured_products_with_sale_and_regular_prices(self):
         regular = {

@@ -590,7 +590,7 @@ class AuthTest(unittest.TestCase):
             [("profiles",), ("orders",), ("refunds",)],
         )
         self.refunds_table.select.assert_called_once_with(
-            "id,created_at,amount,status,order:orders(order_number)"
+            "id,order_id,category,reason,created_at,amount,status,order:orders(order_number,status)"
         )
         self.refunds_table.select.return_value.eq.assert_called_once_with("profile_id", "user-1")
         self.refunds_table.select.return_value.eq.return_value.order.assert_called_once_with(
@@ -631,6 +631,7 @@ class AuthTest(unittest.TestCase):
                     "id": "order-id", "order_number": "VF-1", "status": status,
                     "created_at": "2026-01-01T20:30:00+00:00",
                     "total_amount": 0 if status == "pending" else 23000,
+                    "shipping_fee": 3000,
                     "items": [{"product_name": "셔츠", "color": "검정", "size": "M",
                                "quantity": 2, "price": 10000}],
                 }]
@@ -641,6 +642,14 @@ class AuthTest(unittest.TestCase):
                     self.assertIn(expected, html)
                 self.assertIn("총 금액 미확정" if status == "pending" else "총 금액 23,000원", html)
                 self.assertEqual("환불 신청</button>" in html, status == "delivered")
+                if status == "delivered":
+                    for expected in (
+                        'action="/order/order-id/refund"', 'name="csrf_token"',
+                        'name="category"', 'name="reason"', "단순변심", "상품불량",
+                        "배송오류", "사이즈불일치", "기타", 'data-bs-toggle="modal"',
+                        'data-subtotal="20000"', 'data-shipping="3000"', "예상 환불 금액",
+                    ):
+                        self.assertIn(expected, html)
                 self.assertNotIn("아직 주문 내역이 없습니다", html)
 
     def test_mypage_keeps_profile_when_order_query_fails(self):
@@ -664,7 +673,7 @@ class AuthTest(unittest.TestCase):
             flask_session.update(user_id="user-1", access_token="access-token",
                                  refresh_token="refresh-token", expires_at=time.time() + 3600)
         self.refunds_query.execute.return_value.data = [
-            {"id": str(index), "status": status, "amount": amount,
+            {"id": str(index), "order_id": f"order-{index}", "status": status, "amount": amount,
              "created_at": "2026-01-01T20:30:00+00:00", "order": {"order_number": f"VF-{index}"}}
             for index, (status, amount) in enumerate(
                 (("requested", 0), ("approved", 23000), ("rejected", 0))
@@ -677,6 +686,29 @@ class AuthTest(unittest.TestCase):
         ):
             self.assertIn(expected, html)
         self.assertNotIn("아직 환불 내역이 없습니다", html)
+
+    def test_mypage_retry_uses_saved_category_and_reason(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        self.orders_query.execute.return_value.data = [{
+            "id": "order-id", "order_number": "VF-1", "status": "delivered",
+            "created_at": "2026-01-01T20:30:00+00:00", "total_amount": 23000,
+            "shipping_fee": 3000, "items": [{"product_name": "셔츠", "color": "검정",
+                "size": "M", "quantity": 2, "price": 10000}],
+        }]
+        self.refunds_query.execute.return_value.data = [{
+            "id": "refund-id", "order_id": "order-id", "category": "상품불량",
+            "reason": "손상됨", "status": "requested", "amount": 0,
+            "created_at": "2026-01-01T20:30:00+00:00", "order": {"order_number": "VF-1"},
+        }]
+        html = self.client.get("/mypage").get_data(as_text=True)
+        for expected in (
+            'name="category" value="상품불량"', 'value="상품불량" selected',
+            'name="reason" maxlength="1000" required readonly>손상됨',
+            "기존 사유로 다시 처리합니다.",
+        ):
+            self.assertIn(expected, html)
 
     def test_mypage_keeps_other_tabs_when_refund_query_fails(self):
         with self.client.session_transaction() as flask_session:

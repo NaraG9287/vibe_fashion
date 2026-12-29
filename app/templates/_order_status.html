@@ -1,0 +1,14 @@
+{% macro status_badge(status, extra_class="") %}
+{%- set badges = {
+  "pending": ("결제대기", "secondary"),
+  "paid": ("결제완료", "primary"),
+  "preparing": ("상품준비중", "primary"),
+  "shipped": ("배송중", "info"),
+  "delivered": ("배송완료", "success"),
+  "refund_requested": ("환불신청됨", "warning"),
+  "refunded": ("환불완료", "warning"),
+  "cancelled": ("주문취소", "secondary"),
+} -%}
+{%- set label, color = badges[status] -%}
+<span class="badge text-bg-{{ color }}{% if extra_class %} {{ extra_class }}{% endif %}">{{ label }}</span>
+{%- endmacro %}

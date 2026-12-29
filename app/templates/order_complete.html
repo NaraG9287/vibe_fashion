@@ -1,14 +1,5 @@
 {% extends "base.html" %}
-{% set status_badges = {
-  "pending": ("결제대기", "secondary"),
-  "paid": ("결제완료", "primary"),
-  "preparing": ("상품준비중", "primary"),
-  "shipped": ("배송중", "info"),
-  "delivered": ("배송완료", "success"),
-  "refund_requested": ("환불신청됨", "warning"),
-  "refunded": ("환불완료", "warning"),
-  "cancelled": ("주문취소", "secondary"),
-} %}
+{% from "_order_status.html" import status_badge %}
 {% block title %}{% if order.status == "paid" %}주문 완료{% else %}주문 상세{% endif %} | VIBE-FASHION{% endblock %}
 {% block content %}
 <section class="container inner-page">
@@ -22,8 +13,7 @@
         <p class="eyebrow">ORDER DETAIL</p>
         <h1 class="page-title">주문 상세</h1>
         {% endif %}
-        {% set status_label, status_color = status_badges[order.status] %}
-        <p><span class="badge text-bg-{{ status_color }} fs-6">{{ status_label }}</span></p>
+        <p>{{ status_badge(order.status, "fs-6") }}</p>
         {% if order.status == "paid" %}
         <div class="alert alert-primary" role="status">상품 준비가 시작되면 마이페이지에서 배송 상태를 확인하실 수 있습니다</div>
         {% endif %}

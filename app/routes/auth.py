@@ -3,6 +3,7 @@
 import os
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from typing import Callable, Literal, TypeVar
 
@@ -17,6 +18,9 @@ from supabase_auth.errors import AuthError
 auth = Blueprint("auth", __name__)
 
 _VIEW = TypeVar("_VIEW", bound=Callable)
+
+# 주문 일시는 한국 표준시로 표시합니다.
+KST = timezone(timedelta(hours=9))
 
 MESSAGES = {
     "auth_unavailable": "인증 서비스에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.",
@@ -482,6 +486,29 @@ def reset_password():
     )
 
 
+def _user_orders():
+    """로그인 사용자의 주문을 최신순으로 조회합니다. 실패하면 None을 반환합니다."""
+    try:
+        orders = (
+            g.supabase.table("orders")
+            .select(
+                "id,order_number,created_at,total_amount,status,"
+                "items:order_items(product_name,color,size,quantity,price)"
+            )
+            .eq("profile_id", session["user_id"])
+            .order("created_at", desc=True)
+            .execute()
+            .data
+        )
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        _log_auth_error(exc, "주문 내역 조회")
+        return None
+    for order in orders:
+        ordered_at = datetime.fromisoformat(order["created_at"]).astimezone(KST)
+        order["ordered_at"] = ordered_at.strftime("%Y-%m-%d %H:%M")
+    return orders
+
+
 @auth.get("/mypage")
 @login_required
 def mypage():
@@ -515,6 +542,7 @@ def mypage():
     return _render(
         "auth/mypage.html",
         profile=profiles[0],
+        orders=_user_orders(),
         social_success_message=MESSAGES.get(f"{method}_login_success"),
         has_email_identity=has_email_identity,
         password_change_csrf=session.get("password_change_csrf"),

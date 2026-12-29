@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_order_status.html" import status_badge %}
 {% block title %}마이페이지 | VIBE-FASHION{% endblock %}
 {% block content %}
 <section class="container py-5" style="max-width: 640px;">
@@ -65,7 +66,48 @@
       {% endif %}
     </div>
     <div class="tab-pane fade" id="orders-panel" role="tabpanel" aria-labelledby="orders-tab" tabindex="0">
+      {% if orders is not defined or orders is none %}
+      <div class="alert alert-danger mb-0" role="alert">주문 내역을 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.</div>
+      {% elif not orders %}
       <p class="text-body-secondary mb-0">아직 주문 내역이 없습니다.</p>
+      {% else %}
+      <div class="accordion" id="order-list">
+        {% for order in orders %}
+        <div class="accordion-item">
+          <h2 class="accordion-header">
+            <button class="accordion-button collapsed gap-2" type="button" data-bs-toggle="collapse" data-bs-target="#order-{{ order.id }}" aria-expanded="false" aria-controls="order-{{ order.id }}">
+              <span class="flex-grow-1 text-break">
+                <span class="d-block mb-1">{{ status_badge(order.status) }}</span>
+                <strong class="d-block small">{{ order.order_number }}</strong>
+                <span class="d-block small text-body-secondary">{{ order.ordered_at }}</span>
+                <span class="d-block">총 금액 {% if order.total_amount %}{{ "{:,.0f}".format(order.total_amount) }}원{% else %}미확정{% endif %}</span>
+              </span>
+              <span class="small text-nowrap">상세보기</span>
+            </button>
+          </h2>
+          {% if order.status == "delivered" %}
+          <div class="d-flex flex-wrap align-items-center gap-2 px-3 py-2">
+            <button type="button" class="btn btn-outline-danger btn-sm" disabled>환불 신청</button>
+            <span class="form-text mt-0">환불 신청 기능은 준비 중입니다.</span>
+          </div>
+          {% endif %}
+          <div id="order-{{ order.id }}" class="accordion-collapse collapse" data-bs-parent="#order-list">
+            <div class="accordion-body">
+              <ul class="list-group list-group-flush">
+                {% for item in order["items"] %}
+                <li class="list-group-item px-0">
+                  <strong>{{ item.product_name }}</strong>
+                  <div class="small text-body-secondary">색상 {{ item.color or "-" }} · 사이즈 {{ item.size or "-" }}</div>
+                  <div class="small">수량 {{ item.quantity }}개 · 가격 {{ "{:,.0f}".format(item.price) }}원</div>
+                </li>
+                {% endfor %}
+              </ul>
+            </div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
     </div>
     <div class="tab-pane fade" id="refunds-panel" role="tabpanel" aria-labelledby="refunds-tab" tabindex="0">
       <p class="text-body-secondary mb-0">아직 환불 내역이 없습니다.</p>

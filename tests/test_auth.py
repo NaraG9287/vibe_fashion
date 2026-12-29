@@ -35,6 +35,8 @@ class AuthTest(unittest.TestCase):
         self.profile_query.execute.return_value.data = [{
             "full_name": "홍길동", "email": "member@example.com", "phone": "010-1234-5678",
         }]
+        self.orders_query = self.supabase.table.return_value.select.return_value.eq.return_value.order.return_value
+        self.orders_query.execute.return_value.data = []
         app = create_app()
         app.config.update(TESTING=True, SECRET_KEY="test-key")
         @app.get("/test-user-data")
@@ -577,11 +579,13 @@ class AuthTest(unittest.TestCase):
                                  refresh_token="refresh-token", expires_at=time.time() + 3600)
         response = self.client.get("/mypage")
         self.assertEqual(response.status_code, 200)
-        self.supabase.table.assert_called_once_with("profiles")
+        self.assertEqual([call.args for call in self.supabase.table.call_args_list], [("profiles",), ("orders",)])
         select = self.supabase.table.return_value.select
-        select.assert_called_once_with("full_name,email,phone")
-        select.return_value.eq.assert_called_once_with("id", "user-1")
+        select.assert_any_call("full_name,email,phone")
+        select.return_value.eq.assert_any_call("id", "user-1")
         select.return_value.eq.return_value.limit.assert_called_once_with(1)
+        select.return_value.eq.assert_any_call("profile_id", "user-1")
+        select.return_value.eq.return_value.order.assert_called_once_with("created_at", desc=True)
         options = self.create_client.call_args.kwargs["options"]
         self.assertEqual(options.headers["Authorization"], "Bearer access-token")
         html = response.get_data(as_text=True)
@@ -594,6 +598,50 @@ class AuthTest(unittest.TestCase):
         ):
             self.assertIn(expected, html)
         self.assertNotIn("이 페이지는 실습이 진행되며 내용이 채워집니다", html)
+
+    def test_mypage_lists_orders_with_items_and_refund_button_for_delivered_only(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        statuses = {
+            "pending": ("secondary", "결제대기"), "paid": ("primary", "결제완료"),
+            "preparing": ("primary", "상품준비중"), "shipped": ("info", "배송중"),
+            "delivered": ("success", "배송완료"), "refund_requested": ("warning", "환불신청됨"),
+            "refunded": ("warning", "환불완료"), "cancelled": ("secondary", "주문취소"),
+        }
+        for status, (color, label) in statuses.items():
+            with self.subTest(status=status):
+                self.orders_query.execute.return_value.data = [{
+                    "id": "order-id", "order_number": "VF-1", "status": status,
+                    "created_at": "2026-01-01T20:30:00+00:00",
+                    "total_amount": 0 if status == "pending" else 23000,
+                    "items": [{"product_name": "셔츠", "color": "검정", "size": "M",
+                               "quantity": 2, "price": 10000}],
+                }]
+                html = self.client.get("/mypage").get_data(as_text=True)
+                self.assertIn(f'text-bg-{color}">{label}</span>', html)
+                for expected in ("VF-1", "2026-01-02 05:30", "셔츠", "색상 검정 · 사이즈 M",
+                                 "수량 2개 · 가격 10,000원", 'data-bs-target="#order-order-id"'):
+                    self.assertIn(expected, html)
+                self.assertIn("총 금액 미확정" if status == "pending" else "총 금액 23,000원", html)
+                self.assertEqual("환불 신청</button>" in html, status == "delivered")
+                self.assertNotIn("아직 주문 내역이 없습니다", html)
+
+    def test_mypage_keeps_profile_when_order_query_fails(self):
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        self.orders_query.execute.side_effect = APIError({
+            "message": "access-token", "code": "42501", "hint": None, "details": None,
+        })
+        with self.assertLogs("app", level="ERROR") as logs:
+            response = self.client.get("/mypage")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("홍길동", html)
+        self.assertIn("주문 내역을 불러올 수 없습니다", html)
+        self.assertNotIn("아직 주문 내역이 없습니다", html)
+        self.assertNotIn("access-token", "\n".join(logs.output))
 
     def test_mypage_reports_missing_or_inaccessible_profile(self):
         with self.client.session_transaction() as flask_session:
@@ -621,7 +669,11 @@ class AuthTest(unittest.TestCase):
         requests = []
 
         def respond(request):
-            requests.append((request.headers["authorization"], request.url.params["id"]))
+            table = request.url.path.rsplit("/", 1)[-1]
+            column = "id" if table == "profiles" else "profile_id"
+            requests.append((request.headers["authorization"], table, request.url.params[column]))
+            if table == "orders":
+                return httpx.Response(200, json=[])
             return httpx.Response(200, json=[{
                 "full_name": "이름", "email": None, "phone": None,
             }])
@@ -642,7 +694,10 @@ class AuthTest(unittest.TestCase):
                 response = client.get("/mypage")
                 self.assertEqual(response.status_code, 200)
                 self.assertIn("미등록", response.get_data(as_text=True))
-        self.assertEqual(requests, [("Bearer jwt-1", "eq.user-1"), ("Bearer jwt-2", "eq.user-2")])
+        self.assertEqual(requests, [
+            ("Bearer jwt-1", "profiles", "eq.user-1"), ("Bearer jwt-1", "orders", "eq.user-1"),
+            ("Bearer jwt-2", "profiles", "eq.user-2"), ("Bearer jwt-2", "orders", "eq.user-2"),
+        ])
 
     def test_expired_session_refreshes_and_updates_server_storage(self):
         with self.client.session_transaction() as flask_session:

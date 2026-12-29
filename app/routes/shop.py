@@ -2,7 +2,7 @@
 
 import os
 import re
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_template, request, session, url_for
 from httpx import HTTPError, InvalidURL
@@ -160,6 +160,8 @@ def user_cart_contents():
         option = row["option"]
         item = {
             "id": row["id"],
+            "product_id": row["product_id"],
+            "option_id": row["option_id"],
             "quantity": row["quantity"],
             "available": bool(
                 product and product["is_active"] and option
@@ -544,3 +546,122 @@ def checkout():
         abort(409, description="장바구니가 변경되었습니다. 다시 확인해 주세요.")
     g.cart_count = 0
     return render_template("checkout.html", total=total)
+
+
+@shop.post("/order/create")
+def create_order():
+    if not session.get("user_id"):
+        return redirect(url_for("auth.login", error="login_required"), code=303)
+
+    items = user_cart_contents()
+    if not items:
+        return redirect(url_for("shop.cart"), code=303)
+    if any(type(item["quantity"]) is not int or item["quantity"] < 1 for item in items):
+        abort(400, description="주문 수량이 올바르지 않습니다.")
+    if any(cart_blocked(item) for item in items):
+        return redirect(url_for("shop.cart"), code=303)
+
+    payload = request.get_json(silent=True)
+    if request.is_json and not isinstance(payload, dict):
+        return jsonify({"success": False, "message": "요청 형식이 올바르지 않습니다."}), 400
+    if not request.is_json:
+        payload = request.form
+    recipient_name = payload.get("recipient_name", "")
+    recipient_phone = payload.get("recipient_phone", payload.get("phone", ""))
+    shipping_address = payload.get("shipping_address", payload.get("address", ""))
+    memo = payload.get("memo", "")
+    recipient_name = recipient_name.strip() if isinstance(recipient_name, str) else ""
+    recipient_phone = recipient_phone.strip() if isinstance(recipient_phone, str) else ""
+    shipping_address = shipping_address.strip() if isinstance(shipping_address, str) else ""
+    form_values = {
+        "recipient_name": recipient_name,
+        "phone": recipient_phone,
+        "address": shipping_address,
+        "memo": memo.strip() if isinstance(memo, str) else "",
+    }
+
+    if not recipient_name:
+        error_message = "수령인 이름을 입력해 주세요."
+    elif not re.fullmatch(r"010-\d{4}-\d{4}", recipient_phone):
+        error_message = "휴대폰 번호를 010-0000-0000 형식으로 입력해 주세요."
+    elif len(shipping_address) < 5:
+        error_message = "배송 주소를 5자 이상 입력해 주세요."
+    else:
+        error_message = None
+
+    if error_message:
+        if request.is_json:
+            return jsonify({"success": False, "message": error_message}), 400
+        subtotal, shipping, total = cart_amounts(items)
+        g.cart_count = sum(item["quantity"] for item in items)
+        return render_template(
+            "checkout_review.html", items=items, subtotal=subtotal, shipping=shipping, total=total,
+            form_values=form_values, error_message=error_message,
+        ), 400
+
+    order_number = "VF-" + uuid4().hex.upper()
+    try:
+        order_result = (
+            g.supabase.table("orders")
+            .insert({
+                "profile_id": session["user_id"],
+                "order_number": order_number,
+                "shipping_address": shipping_address,
+                "recipient_name": recipient_name,
+                "recipient_phone": recipient_phone,
+                "shipping_memo": form_values["memo"] or None,
+            })
+            .select("id")
+            .execute()
+        )
+        order_rows = order_result.data
+        if not order_rows or not order_rows[0].get("id"):
+            current_app.logger.error("주문 생성 응답에 주문 ID가 없습니다.")
+            abort(503, description="주문을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+        order_id = order_rows[0]["id"]
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        current_app.logger.error("주문 생성 실패 (오류 유형: %s)", type(exc).__name__)
+        abort(503, description="주문을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+
+    order_items = [
+        {
+            "order_id": order_id,
+            "product_id": item["product_id"],
+            "option_id": item["option_id"],
+            "product_name": item["product"]["name"],
+            "color": item.get("color"),
+            "size": item.get("size"),
+            "quantity": item["quantity"],
+            "price": item["product"]["price"],
+        }
+        for item in items
+    ]
+    try:
+        g.supabase.table("order_items").insert(order_items).execute()
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as exc:
+        current_app.logger.error("주문 항목 저장 실패 (오류 유형: %s)", type(exc).__name__)
+        try:
+            cleanup_result = (
+                g.supabase.table("orders")
+                .delete()
+                .eq("id", order_id)
+                .eq("profile_id", session["user_id"])
+                .select("id")
+                .execute()
+            )
+            if not cleanup_result.data:
+                current_app.logger.error("불완전한 주문 정리 결과가 비어 있습니다.")
+        except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError) as cleanup_exc:
+            current_app.logger.error(
+                "불완전한 주문 정리 실패 (오류 유형: %s)", type(cleanup_exc).__name__
+            )
+        abort(503, description="주문 항목을 저장하지 못했습니다. 다시 시도해 주세요.")
+
+    g.cart_count = sum(item["quantity"] for item in items)
+    if request.is_json:
+        return jsonify({
+            "success": True,
+            "order_id": order_id,
+            "order_number": order_number,
+        }), 201
+    return render_template("checkout.html", order_number=order_number), 201

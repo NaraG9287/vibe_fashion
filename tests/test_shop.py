@@ -13,6 +13,7 @@ from app import create_app
 PRODUCT_ID = "00000000-0000-4000-8000-000000000001"
 CART_ID = "00000000-0000-4000-8000-000000000021"
 OPTION_ID = "00000000-0000-4000-8000-000000000011"
+ORDER_ID = "00000000-0000-4000-8000-000000000031"
 PRODUCT = {
     "id": PRODUCT_ID,
     "name": "베이직 크롭 티셔츠",
@@ -66,12 +67,19 @@ class ShopTest(unittest.TestCase):
         self.user_supabase = self.auth_create_client.return_value
         self.user_options_table = MagicMock()
         self.user_carts_table = MagicMock()
+        self.orders_table = MagicMock()
+        self.order_items_table = MagicMock()
         self.user_option_query = self.user_options_table.select.return_value
         self.user_cart_query = self.user_carts_table.select.return_value
         self.user_supabase.table.side_effect = lambda table: {
             "product_options": self.user_options_table,
             "carts": self.user_carts_table,
+            "orders": self.orders_table,
+            "order_items": self.order_items_table,
         }[table]
+        self.orders_table.insert.return_value.select.return_value.execute.return_value.data = [
+            {"id": ORDER_ID},
+        ]
         self.user_option_query.eq.return_value = self.user_option_query
         self.user_option_query.limit.return_value = self.user_option_query
         self.user_cart_query.eq.return_value = self.user_cart_query
@@ -322,6 +330,7 @@ class ShopTest(unittest.TestCase):
         self.assertIn('name="recipient_name"', html)
         self.assertIn('name="phone"', html)
         self.assertIn('name="memo"', html)
+        self.assertIn('action="/order/create"', html)
         self.assertIn('button.disabled = true', html)
         self.user_carts_table.delete.assert_not_called()
 
@@ -357,6 +366,96 @@ class ShopTest(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("주소를 5자 이상", response.get_data(as_text=True))
         self.user_carts_table.delete.assert_not_called()
+
+    def test_order_create_inserts_owned_order_and_price_snapshot_with_user_jwt(self):
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [cart_row()]
+
+        response = self.client.post("/order/create", json={
+            "recipient_name": "받는 사람",
+            "recipient_phone": "010-1234-5678",
+            "shipping_address": "서울시 강남구",
+            "memo": "문 앞에 놓아 주세요",
+        })
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(response.json["success"])
+        self.assertRegex(response.json["order_number"], r"^VF-[0-9A-F]{32}$")
+        self.orders_table.insert.assert_called_once_with({
+            "profile_id": "user-1",
+            "order_number": response.json["order_number"],
+            "shipping_address": "서울시 강남구",
+            "recipient_name": "받는 사람",
+            "recipient_phone": "010-1234-5678",
+            "shipping_memo": "문 앞에 놓아 주세요",
+        })
+        self.order_items_table.insert.assert_called_once_with([{
+            "order_id": ORDER_ID,
+            "product_id": PRODUCT_ID,
+            "option_id": OPTION_ID,
+            "product_name": PRODUCT["name"],
+            "color": "검정",
+            "size": "M",
+            "quantity": 2,
+            "price": 21900,
+        }])
+        self.assertEqual(
+            [call.args[0] for call in self.user_supabase.table.call_args_list],
+            ["carts", "orders", "order_items"],
+        )
+        self.assertEqual(
+            self.auth_create_client.call_args.kwargs["options"].headers["Authorization"],
+            "Bearer user-access-token",
+        )
+
+    def test_order_create_requires_login_and_rejects_invalid_phone_or_stock(self):
+        response = self.client.post("/order/create", json={})
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/auth/login?error=login_required")
+
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [cart_row()]
+        response = self.client.post("/order/create", json={
+            "recipient_name": "받는 사람",
+            "recipient_phone": "01012345678",
+            "shipping_address": "서울시 강남구",
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json["success"], False)
+        self.orders_table.insert.assert_not_called()
+
+        self.user_cart_query.execute.return_value.data = [cart_row(quantity=6, stock=5)]
+        response = self.client.post("/order/create", json={
+            "recipient_name": "받는 사람",
+            "recipient_phone": "010-1234-5678",
+            "shipping_address": "서울시 강남구",
+        })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/cart")
+        self.orders_table.insert.assert_not_called()
+
+    def test_order_create_cleans_up_header_if_items_insert_fails(self):
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [cart_row()]
+        self.order_items_table.insert.return_value.execute.side_effect = ConnectError(
+            "connection failed"
+        )
+        order_delete = self.orders_table.delete.return_value
+        order_delete.eq.return_value = order_delete
+        order_delete.select.return_value = order_delete
+        order_delete.execute.return_value.data = [{"id": ORDER_ID}]
+
+        with self.assertLogs("app", level="ERROR"):
+            response = self.client.post("/order/create", json={
+                "recipient_name": "받는 사람",
+                "recipient_phone": "010-1234-5678",
+                "shipping_address": "서울시 강남구",
+            })
+
+        self.assertEqual(response.status_code, 503)
+        self.orders_table.delete.assert_called_once()
+        self.orders_table.delete.return_value.eq.assert_any_call("id", ORDER_ID)
+        self.orders_table.delete.return_value.eq.assert_any_call("profile_id", "user-1")
 
     def test_authenticated_cart_remove_filters_profile_and_cart_id(self):
         self.login_test_user()

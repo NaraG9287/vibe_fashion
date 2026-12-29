@@ -25,7 +25,7 @@
       </div>
 
       <h2 class="h5 fw-bold mt-5 mb-3">배송지 정보</h2>
-      <form method="post" action="{{ url_for('shop.checkout') }}" id="checkout-form">
+      <form method="post" action="{{ url_for('shop.create_order') }}" id="checkout-form">
         <div class="mb-3">
           <label class="form-label" for="recipient-name">수령인 이름</label>
           <input class="form-control" id="recipient-name" name="recipient_name" type="text"

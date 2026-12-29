@@ -14,7 +14,7 @@
 <body>
   <header class="site-header">
     <nav class="container d-flex flex-wrap align-items-center justify-content-between gap-3 py-4" aria-label="메인 메뉴">
-      <a class="brand" href="{{ url_for('shop.index') }}">VIBE<span>-</span>FASHION</a>
+      <a class="brand" href="{{ url_for('shop.index') }}">VIBE<span>-</span>POKEMON</a>
       <div class="d-flex flex-wrap align-items-center gap-3 gap-md-4">
         <a class="nav-link" href="{{ url_for('shop.index') }}#products">컬렉션</a>
         <a class="nav-link" href="{{ url_for('shop.cart') }}">장바구니 {% if cart_count is not none %}<span class="cart-count">{{ cart_count }}</span>{% endif %}</a>
@@ -34,7 +34,7 @@
   <main>{% block content %}{% endblock %}</main>
   <footer class="site-footer">
     <div class="container d-flex flex-wrap justify-content-between gap-2">
-      <strong>VIBE-FASHION</strong>
+      <strong>VIBE-POKEMON</strong>
       <span>일상에 어울리는 나만의 분위기 · 데모 쇼핑몰</span>
     </div>
   </footer>

@@ -1,8 +1,10 @@
 import base64
 import json
+import runpy
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -62,6 +64,67 @@ class AuthTest(unittest.TestCase):
                 expires_at=int(time.time()) + 3600,
             ),
         )
+
+    def _register_admin_route(self):
+        with patch("app.create_app", return_value=self.app):
+            return runpy.run_path(str(Path(__file__).resolve().parent.parent / "run.py"))
+
+    def test_admin_requires_login_even_when_decorator_is_used_alone(self):
+        module = self._register_admin_route()
+
+        @self.app.get("/test-admin-required")
+        @module["admin_required"]
+        def admin_only():
+            return "관리자"
+
+        for path in ("/admin", "/test-admin-required"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(response.location, "/auth/login?error=login_required")
+        self.supabase.table.assert_not_called()
+
+    def test_admin_allows_only_current_admin_profile(self):
+        self._register_admin_route()
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        for profiles, status in (
+            ([{"role": "admin"}], 200),
+            ([{"role": "customer"}], 403),
+            ([{"role": None}], 403),
+            ([], 403),
+        ):
+            with self.subTest(profiles=profiles):
+                self.profile_query.execute.return_value.data = profiles
+                response = self.client.get("/admin")
+                self.assertEqual(response.status_code, status)
+                if status == 200:
+                    self.assertEqual(response.get_data(as_text=True), "관리자 대시보드 (준비 중)")
+        self.supabase.table.assert_called_with("profiles")
+        select = self.supabase.table.return_value.select
+        select.assert_called_with("role")
+        select.return_value.eq.assert_called_with("id", "user-1")
+        select.return_value.eq.return_value.limit.assert_called_with(1)
+        self.assertEqual(
+            self.create_client.call_args.kwargs["options"].headers["Authorization"],
+            "Bearer access-token",
+        )
+        self.assertEqual(self.client.post("/admin").status_code, 405)
+
+    def test_admin_profile_query_failure_returns_service_error(self):
+        self._register_admin_route()
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        self.profile_query.execute.side_effect = APIError({
+            "message": "access-token", "code": "42501", "hint": None, "details": None,
+        })
+        with self.assertLogs("app", level="ERROR") as logs:
+            response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("관리자 권한을 확인할 수 없습니다", response.get_data(as_text=True))
+        self.assertNotIn("access-token", "\n".join(logs.output))
 
     def test_auth_forms_use_bootstrap_and_show_korean_query_messages(self):
         for path in ("/auth/login", "/auth/signup", "/auth/forgot-password", "/auth/reset-password"):

@@ -210,9 +210,40 @@ def cart_amounts(items):
 
 
 def normalize_phone(value):
-    """하이픈 유무와 관계없이 010-0000-0000 형식으로 바꾸고, 잘못된 번호는 None을 반환합니다."""
-    match = re.fullmatch(r"010(-?)([0-9]{4})\1([0-9]{4})", value)
-    return f"010-{match[2]}-{match[3]}" if match else None
+    """전화번호를 앞자리 3자리와 뒷자리 8자리 형식으로 정규화합니다."""
+    match = re.fullmatch(r"([0-9]{3})(-?)([0-9]{4})\2([0-9]{4})", value)
+    return f"{match[1]}-{match[3]}-{match[4]}" if match else None
+
+
+def checkout_phone(payload):
+    phone = payload.get("recipient_phone", payload.get("phone", ""))
+    phone = phone.strip() if isinstance(phone, str) else ""
+    if "phone_prefix" not in payload:
+        digits = phone.replace("-", "")
+        prefix = digits[:3]
+        return phone, {
+            "phone_prefix": prefix if prefix in {"010", "011"} else "other",
+            "phone_other_prefix": "" if prefix in {"010", "011"} else prefix,
+            "phone": digits[3:],
+        }
+
+    selected = payload.get("phone_prefix", "")
+    other = payload.get("phone_other_prefix", "")
+    selected = selected if isinstance(selected, str) else ""
+    other = other.strip() if isinstance(other, str) else ""
+    prefix = other if selected == "other" else selected
+    number = ""
+    if (
+        selected in {"010", "011", "other"}
+        and re.fullmatch(r"[0-9]{3}", prefix)
+        and re.fullmatch(r"[0-9]{8}", phone)
+    ):
+        number = prefix + phone
+    return number, {
+        "phone_prefix": selected,
+        "phone_other_prefix": other,
+        "phone": phone,
+    }
 
 
 def dummy_payment_enabled():
@@ -652,16 +683,17 @@ def checkout():
     if not items or any(item.get("stock") == 0 for item in items):
         return redirect(url_for("shop.cart"), code=303)
     items = orderable_cart(items)
+    phone, phone_values = checkout_phone(request.form)
     form_values = {
         "recipient_name": request.form.get("recipient_name", "").strip(),
-        "phone": request.form.get("phone", "").strip(),
         "address": request.form.get("address", "").strip(),
         "memo": request.form.get("memo", "").strip(),
+        **phone_values,
     }
     if not form_values["recipient_name"]:
         error_message = "수령인 이름을 입력해 주세요."
-    elif not normalize_phone(form_values["phone"]):
-        error_message = "휴대폰 번호를 010-0000-0000 또는 01000000000 형식으로 입력해 주세요."
+    elif not normalize_phone(phone):
+        error_message = "휴대폰 번호 앞자리 3자리와 뒷자리 8자리를 입력해 주세요."
     elif len(form_values["address"]) < 5:
         error_message = "배송 주소를 5자 이상 입력해 주세요."
     else:
@@ -715,23 +747,22 @@ def create_order():
     if not request.is_json:
         payload = request.form
     recipient_name = payload.get("recipient_name", "")
-    recipient_phone = payload.get("recipient_phone", payload.get("phone", ""))
+    recipient_phone, phone_values = checkout_phone(payload)
     shipping_address = payload.get("shipping_address", payload.get("address", ""))
     memo = payload.get("memo", "")
     recipient_name = recipient_name.strip() if isinstance(recipient_name, str) else ""
-    recipient_phone = recipient_phone.strip() if isinstance(recipient_phone, str) else ""
     shipping_address = shipping_address.strip() if isinstance(shipping_address, str) else ""
     form_values = {
         "recipient_name": recipient_name,
-        "phone": recipient_phone,
         "address": shipping_address,
         "memo": memo.strip() if isinstance(memo, str) else "",
+        **phone_values,
     }
 
     if not recipient_name:
         error_message = "수령인 이름을 입력해 주세요."
     elif not normalize_phone(recipient_phone):
-        error_message = "휴대폰 번호를 010-0000-0000 또는 01000000000 형식으로 입력해 주세요."
+        error_message = "휴대폰 번호 앞자리 3자리와 뒷자리 8자리를 입력해 주세요."
     elif len(shipping_address) < 5:
         error_message = "배송 주소를 5자 이상 입력해 주세요."
     else:

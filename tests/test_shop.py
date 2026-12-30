@@ -441,13 +441,19 @@ class ShopTest(unittest.TestCase):
         html = response.get_data(as_text=True)
         for expected in (
             "주문서", "배송지 정보", "수령인 이름", "휴대폰 번호", "배송 주소", "배송 메모",
-            "010-[0-9]{4}-[0-9]{4}", "43,800원", "3,000원", "46,800원", "결제하기",
+            "43,800원", "3,000원", "46,800원", "결제하기",
             "토스페이먼츠 결제창",
         ):
             self.assertIn(expected, html)
         self.assertIn('name="address" rows="3" minlength="5"', html)
         self.assertIn('name="recipient_name"', html)
         self.assertIn('name="phone"', html)
+        self.assertIn('name="phone_prefix"', html)
+        self.assertIn('<option value="010" selected>', html)
+        self.assertIn('<option value="011" ', html)
+        self.assertIn('<option value="other" ', html)
+        self.assertIn('pattern="[0-9]{3}" maxlength="3"', html)
+        self.assertIn('pattern="[0-9]{8}" maxlength="8"', html)
         self.assertIn('name="memo"', html)
         self.assertIn('action="/order/create"', html)
         self.assertIn('button.disabled = true', html)
@@ -473,7 +479,7 @@ class ShopTest(unittest.TestCase):
             "address": "서울",
         })
         self.assertEqual(response.status_code, 400)
-        self.assertIn("휴대폰 번호를 010-0000-0000", response.get_data(as_text=True))
+        self.assertIn("휴대폰 번호 앞자리 3자리와 뒷자리 8자리", response.get_data(as_text=True))
         self.assertIn('value="받는 사람"', response.get_data(as_text=True))
         self.user_carts_table.delete.assert_not_called()
 
@@ -485,6 +491,85 @@ class ShopTest(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("주소를 5자 이상", response.get_data(as_text=True))
         self.user_carts_table.delete.assert_not_called()
+
+        response = self.client.post("/checkout", data={
+            "recipient_name": "받는 사람",
+            "phone_prefix": "other",
+            "phone_other_prefix": "019",
+            "phone": "12345678",
+            "address": "서울",
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("주소를 5자 이상", response.get_data(as_text=True))
+        self.assertIn('<option value="other" selected>', response.get_data(as_text=True))
+        self.user_carts_table.delete.assert_not_called()
+
+    def test_order_accepts_selected_and_custom_phone_prefixes(self):
+        self.prepare_payment_order()
+        update = self.create_client.return_value.table.return_value.update.return_value
+        update.eq.return_value = update
+        update.is_.return_value = update
+        update.execute.return_value.data = [{"id": ORDER_ID}]
+        for prefix, other, expected in (
+            ("010", "", "010-1234-5678"),
+            ("011", "", "011-1234-5678"),
+            ("other", "019", "019-1234-5678"),
+        ):
+            with self.subTest(prefix=prefix):
+                self.orders_table.insert.reset_mock()
+                response = self.client.post("/order/create", data={
+                    "recipient_name": "받는 사람", "phone_prefix": prefix,
+                    "phone_other_prefix": other, "phone": "12345678", "address": "서울시 강남구",
+                })
+                self.assertEqual(response.status_code, 303)
+                self.assertEqual(response.location, "/payment/checkout/" + ORDER_ID)
+                self.assertEqual(
+                    self.orders_table.insert.call_args.args[0]["recipient_phone"], expected,
+                )
+
+    def test_order_rejects_invalid_split_phone_and_preserves_input(self):
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [cart_row()]
+        for prefix, other, phone in (
+            ("010", "", "1234567"),
+            ("011", "", "123456789"),
+            ("other", "01", "912345678"),
+            ("other", "abc", "12345678"),
+            ("019", "", "12345678"),
+        ):
+            with self.subTest(prefix=prefix, other=other, phone=phone):
+                response = self.client.post("/order/create", data={
+                    "recipient_name": "받는 사람", "phone_prefix": prefix,
+                    "phone_other_prefix": other, "phone": phone, "address": "서울시 강남구",
+                })
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("휴대폰 번호 앞자리 3자리와 뒷자리 8자리", response.get_data(as_text=True))
+        self.orders_table.insert.assert_not_called()
+
+        response = self.client.post("/order/create", data={
+            "recipient_name": "받는 사람", "phone_prefix": "other",
+            "phone_other_prefix": "019", "phone": "12345678", "address": "서울",
+        })
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('<option value="other" selected>', html)
+        self.assertIn('value="019"', html)
+        self.assertIn('value="12345678"', html)
+        self.assertIn("주소를 5자 이상", html)
+
+    def test_legacy_full_phone_supports_other_prefixes_and_rejects_bad_formats(self):
+        from app.routes.shop import normalize_phone
+
+        for value, expected in (
+            ("01112345678", "011-1234-5678"),
+            ("019-1234-5678", "019-1234-5678"),
+            ("019-12345678", None),
+            ("0191234567", None),
+            ("019123456789", None),
+            ("０１９12345678", None),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_phone(value), expected)
 
     def test_payment_fail_displays_message_safely_and_handles_missing_message(self):
         response = self.client.get("/payment/fail", query_string={

@@ -65,6 +65,41 @@ class AuthTest(unittest.TestCase):
             ),
         )
 
+    def test_admin_login_shows_notice_once_for_email_and_social_login(self):
+        self.profile_query.execute.return_value.data = [{
+            "full_name": "관리자", "email": "admin@example.com", "phone": None, "role": "admin",
+        }]
+        self.supabase.auth.sign_in_with_password.return_value = self.auth_response()
+        self.supabase.auth.exchange_code_for_session.return_value = self.auth_response()
+        for method in ("email", "kakao", "microsoft"):
+            with self.subTest(method=method):
+                if method == "email":
+                    response = self.client.post(
+                        "/auth/login", data={"email": "admin@example.com", "password": "test-password"}
+                    )
+                else:
+                    with self.client.session_transaction() as flask_session:
+                        flask_session.update(social_code_verifier="verifier", social_login_method=method)
+                    response = self.client.get("/auth/callback?code=auth-code")
+                page = self.client.get(response.location).get_data(as_text=True)
+                self.assertIn("admin계정입니다", page)
+                self.assertIn('getElementById("admin-login-modal")', page)
+                self.assertNotIn("admin계정입니다", self.client.get("/mypage").get_data(as_text=True))
+        options = self.create_client.call_args.kwargs["options"]
+        self.assertEqual(options.headers["Authorization"], "Bearer access-token")
+
+    def test_customer_login_does_not_show_admin_notice(self):
+        self.profile_query.execute.return_value.data = [{
+            "full_name": "회원", "email": "member@example.com", "phone": None, "role": "customer",
+        }]
+        self.supabase.auth.sign_in_with_password.return_value = self.auth_response()
+        response = self.client.post(
+            "/auth/login", data={"email": "member@example.com", "password": "test-password"}
+        )
+        self.assertNotIn("admin계정입니다", self.client.get(response.location).get_data(as_text=True))
+        with self.client.session_transaction() as flask_session:
+            self.assertNotIn("login_notice_pending", flask_session)
+
     def _register_admin_route(self):
         with patch("app.create_app", return_value=self.app):
             return runpy.run_path(str(Path(__file__).resolve().parent.parent / "run.py"))
@@ -660,7 +695,7 @@ class AuthTest(unittest.TestCase):
             "created_at", desc=True
         )
         select = self.supabase.table.return_value.select
-        select.assert_any_call("full_name,email,phone")
+        select.assert_any_call("full_name,email,phone,role")
         select.return_value.eq.assert_any_call("id", "user-1")
         select.return_value.eq.return_value.limit.assert_called_once_with(1)
         select.return_value.eq.assert_any_call("profile_id", "user-1")

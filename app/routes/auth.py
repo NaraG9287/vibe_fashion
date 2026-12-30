@@ -170,6 +170,7 @@ def _store_login(response, login_method: str, password_authenticated: bool = Fal
     session["access_token"] = access_token
     session["refresh_token"] = refresh_token
     session["expires_at"] = expires_at
+    session["login_notice_pending"] = True
     return True
 
 
@@ -513,7 +514,7 @@ def mypage():
     try:
         profiles = (
             g.supabase.table("profiles")
-            .select("full_name,email,phone")
+            .select("full_name,email,phone,role")
             .eq("id", session["user_id"])
             .limit(1)
             .execute()
@@ -533,6 +534,10 @@ def mypage():
             profile_error="프로필을 찾을 수 없거나 접근 권한이 없습니다.",
         ), 404
 
+    show_admin_login_notice = (
+        session.pop("login_notice_pending", False)
+        and profiles[0].get("role") == "admin"
+    )
     method = session.pop("social_login_success", None)
     has_email_identity = session.get("has_email_identity", False)
     if has_email_identity and not session.get("password_change_csrf"):
@@ -565,6 +570,7 @@ def mypage():
     return _render(
         "auth/mypage.html",
         profile=profiles[0],
+        show_admin_login_notice=show_admin_login_notice,
         orders=orders,
         refunds=refunds,
         pending_refunds=pending_refunds,

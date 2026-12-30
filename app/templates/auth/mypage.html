@@ -181,5 +181,24 @@
 {% endfor %}
 {% endif %}
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js"></script>
+{% if show_admin_login_notice %}
+<div class="modal fade" id="admin-login-modal" tabindex="-1" aria-labelledby="admin-login-title" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title fs-5" id="admin-login-title">로그인 안내</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="닫기"></button>
+      </div>
+      <div class="modal-body">admin계정입니다</div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" data-bs-dismiss="modal">확인</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+  bootstrap.Modal.getOrCreateInstance(document.getElementById("admin-login-modal")).show();
+</script>
+{% endif %}
 <script src="{{ url_for('static', filename='js/refund.js') }}" defer></script>
 {% endblock %}

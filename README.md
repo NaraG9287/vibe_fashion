@@ -39,6 +39,8 @@ Flask 세션에는 Supabase 토큰이 포함되므로, `SESSION_FILE_DIR`을 소
 
 마이페이지는 요청별 `g.supabase`로 로그인 사용자의 `profiles` 행을 조회하므로 해당 사용자의 조회를 허용하는 RLS 정책이 필요합니다. 이름·전화번호 수정 폼은 표시만 하며 저장 기능은 아직 없습니다. 주문 내역 탭은 로그인 사용자의 `orders`를 최신순으로 조회하고 `order_items`를 아코디언으로 표시합니다. 일시는 한국 시간입니다. 환불 탭은 `refunds`를 주문번호와 함께 최신순으로 조회해 신청일·환불 금액·처리 상태를 표시합니다. 로그인 사용자의 장바구니 추가·조회·삭제는 사용자 JWT로 `carts` 테이블을 사용합니다. `profile_id`, `product_id`, `option_id`, `quantity` 컬럼과 `(profile_id, option_id)` 고유 제약 조건, 사용자별 SELECT·INSERT·UPDATE·DELETE RLS 정책이 필요합니다. `POST /order/create`는 사용자 JWT로 본인 장바구니의 현재 상품·옵션을 확인한 뒤 `orders`와 `order_items`에 주문 및 가격 스냅샷을 저장합니다. 주문은 `pending`, 주문 금액은 기본값 0으로 생성된 후 서버가 금액을 검증하여 저장합니다. 배송 메모는 `orders.shipping_memo`에 저장합니다. 사용자별 주문 INSERT RLS 정책, 본인 주문에 연결된 주문 항목 INSERT RLS 정책, 두 테이블의 컬럼 INSERT 권한이 필요합니다. 주문 항목 저장에 실패하면 본인의 항목 없는 `pending` 주문만 삭제합니다. `shipping_memo` 컬럼과 INSERT 권한, 빈 주문 삭제 권한·정책은 [마이그레이션](./supabase/migrations/)에서 추가하며, 나머지 테이블과 RLS 정책은 이 저장소에서 생성하지 않습니다.
 
+관리자로 로그인하면 마이페이지에서 관리자 계정 안내 팝업을 한 번 표시합니다. 이를 위해 로그인 사용자가 본인 `profiles.role`을 조회할 수 있어야 합니다.
+
 `run.py`의 `GET /admin`은 로그인 사용자의 `profiles.role`이 `admin`일 때만 준비 중인 관리자 대시보드를 표시합니다. 본인 프로필의 `role` 조회를 허용하는 RLS 정책이 필요하며, 일반 사용자가 자신의 `role`을 변경할 수 없도록 데이터베이스 권한과 정책을 설정해야 합니다. `app:create_app()`을 직접 실행하는 경우에는 이 경로가 등록되지 않습니다.
 
 배송 완료된 본인 주문은 마이페이지의 환불 신청 모달에서 사유를 입력하고 예상 금액을 확인할 수 있습니다. 상품 금액은 주문 당시 단가와 수량을 기준으로 전액 계산하고, 상품불량·배송오류는 배송비도 포함합니다. 신청은 사용자 JWT로 생성하고, `refund_order_atomic` RPC가 소유권과 상태를 재검증하여 금액과 주문 상태를 한 트랜잭션에서 저장합니다. 이 기능은 [환불 마이그레이션](./supabase/migrations/20261229123000_add_atomic_refund.sql)과 본인 주문·환불 내역 조회 RLS 정책이 필요합니다. 마이그레이션은 `refunds`의 일반 사용자 UPDATE·DELETE 권한을 제거합니다. 적용 전 기존 `requested` 중복 주문이 있는지 확인해야 합니다. 처리 실패 후 재신청하면 기존 신청의 사유를 그대로 사용합니다. 실제 결제 취소나 송금은 수행하지 않습니다.

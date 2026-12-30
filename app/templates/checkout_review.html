@@ -61,7 +61,7 @@
         <div class="d-flex justify-content-between summary-total"><strong>최종 금액</strong><strong>{{ "{:,}".format(total) }}원</strong></div>
         <button class="btn btn-dark w-100 mt-4 py-3" type="submit" form="checkout-form"
                 data-checkout-submit>결제하기</button>
-        <p class="demo-note mb-0">테스트용 더미 결제이며 실제 결제는 진행되지 않습니다.</p>
+        <p class="demo-note mb-0">{% if toss_test %}토스페이먼츠 테스트 결제이며 실제 결제는 진행되지 않습니다.{% else %}테스트용 더미 결제이며 실제 결제는 진행되지 않습니다.{% endif %}</p>
       </div>
     </aside>
   </div>

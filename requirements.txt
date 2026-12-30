@@ -2,4 +2,5 @@ flask
 Flask-Session
 python-dotenv
 supabase
+httpx
 gunicorn

@@ -482,6 +482,123 @@ class ShopTest(unittest.TestCase):
         self.assertIn("주소를 5자 이상", response.get_data(as_text=True))
         self.user_carts_table.delete.assert_not_called()
 
+    def prepare_toss_payment(self):
+        self.login_test_user()
+        self.user_cart_query.execute.return_value.data = [cart_row()]
+        with patch("app.routes.shop.verify_pending_order", return_value=([], 3000, 46800)):
+            response = self.client.post("/order/create", data={
+                "recipient_name": "받는 사람",
+                "phone": "010-1234-5678",
+                "address": "서울시 강남구",
+            })
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/payment/toss")
+        with self.client.session_transaction() as session:
+            return dict(session["toss_test_payment"])
+
+    @patch.dict("os.environ", {
+        "TOSS_PAYMENT_TEST": "1",
+        "TOSSPAYMENTS_CLIENT_KEY": "test_gck_example",
+        "TOSSPAYMENTS_SECRET_KEY": "test_gsk_example",
+    })
+    def test_toss_test_checkout_confirms_server_validated_amount(self):
+        payment = self.prepare_toss_payment()
+        page = self.client.get("/payment/toss")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("test_gck_example", page.get_data(as_text=True))
+        self.assertNotIn("test_gsk_example", page.get_data(as_text=True))
+        callback = self.client.get("/payment/toss/success", query_string={
+            "paymentKey": "payment-key", "orderId": payment["order_number"], "amount": "46800",
+        })
+        self.assertEqual(callback.status_code, 200)
+        self.assertEqual(callback.headers["Referrer-Policy"], "no-referrer")
+        form = {
+            "csrf_token": payment["csrf"], "paymentKey": "payment-key",
+            "orderId": payment["order_number"], "amount": "46800",
+        }
+        confirmation = MagicMock(status_code=200)
+        confirmation.json.return_value = {
+            "status": "DONE", "paymentKey": "payment-key",
+            "orderId": payment["order_number"], "totalAmount": 46800,
+        }
+        with patch("app.routes.shop.verify_pending_order", return_value=([], 3000, 46800)), \
+                patch("app.routes.shop.httpx.post", return_value=confirmation) as post, \
+                patch("app.routes.shop.pay_order", return_value=("완료", 200)) as finalize:
+            self.assertEqual(self.client.post("/confirm", data={**form, "amount": "1"}).status_code, 400)
+            self.assertEqual(self.client.post("/confirm", data={**form, "csrf_token": "wrong"}).status_code, 403)
+            post.assert_not_called()
+            response = self.client.post("/confirm", data=form)
+            self.assertEqual(response.status_code, 200)
+            post.assert_called_once_with(
+                "https://api.tosspayments.com/v1/payments/confirm",
+                json={"paymentKey": "payment-key", "orderId": payment["order_number"], "amount": 46800},
+                auth=("test_gsk_example", ""), timeout=10.0,
+            )
+            finalize.assert_called_once_with(ORDER_ID, payment["order_number"], toss_confirmed=True)
+            self.assertEqual(self.client.post("/confirm", data=form).status_code, 409)
+
+    @patch.dict("os.environ", {
+        "TOSS_PAYMENT_TEST": "1",
+        "TOSSPAYMENTS_CLIENT_KEY": "test_gck_example",
+        "TOSSPAYMENTS_SECRET_KEY": "test_gsk_example",
+    })
+    def test_toss_timeout_blocks_retry_and_changed_amount_blocks_confirmation(self):
+        payment = self.prepare_toss_payment()
+        form = {
+            "csrf_token": payment["csrf"], "paymentKey": "payment-key",
+            "orderId": payment["order_number"], "amount": "46800",
+        }
+        with patch("app.routes.shop.httpx.post", side_effect=ConnectError("unavailable")) as post:
+            with patch("app.routes.shop.verify_pending_order", return_value=([], 0, 50000)):
+                self.assertEqual(self.client.post("/confirm", data=form).status_code, 409)
+            post.assert_not_called()
+            with patch("app.routes.shop.verify_pending_order", return_value=([], 3000, 46800)):
+                with self.assertLogs("app", level="ERROR"):
+                    response = self.client.post("/confirm", data=form)
+                self.assertEqual(response.status_code, 502)
+                self.assertIn("다시 결제하지 말고", response.get_data(as_text=True))
+                self.assertEqual(self.client.post("/confirm", data=form).status_code, 400)
+                post.assert_called_once()
+
+    @patch.dict("os.environ", {
+        "TOSS_PAYMENT_TEST": "1",
+        "TOSSPAYMENTS_CLIENT_KEY": "test_gck_example",
+        "TOSSPAYMENTS_SECRET_KEY": "test_gsk_example",
+    })
+    def test_toss_does_not_finalize_unconfirmed_or_unowned_payment(self):
+        payment = self.prepare_toss_payment()
+        form = {
+            "csrf_token": payment["csrf"], "paymentKey": "payment-key",
+            "orderId": payment["order_number"], "amount": "46800",
+        }
+        confirmation = MagicMock(status_code=200)
+        confirmation.json.return_value = {
+            "status": "WAITING_FOR_DEPOSIT", "paymentKey": "payment-key",
+            "orderId": payment["order_number"], "totalAmount": 46800,
+        }
+        with patch("app.routes.shop.verify_pending_order", return_value=([], 3000, 46800)), \
+                patch("app.routes.shop.httpx.post", return_value=confirmation) as post, \
+                patch("app.routes.shop.pay_order") as finalize:
+            with self.client.session_transaction() as session:
+                session["user_id"] = "other-user"
+            self.assertEqual(self.client.post("/confirm", data=form).status_code, 409)
+            post.assert_not_called()
+            with self.client.session_transaction() as session:
+                session["user_id"] = "user-1"
+            with self.assertLogs("app", level="ERROR"):
+                self.assertEqual(self.client.post("/confirm", data=form).status_code, 502)
+            finalize.assert_not_called()
+
+    @patch.dict("os.environ", {
+        "TOSS_PAYMENT_TEST": "1",
+        "TOSSPAYMENTS_CLIENT_KEY": "live_gck_example",
+        "TOSSPAYMENTS_SECRET_KEY": "live_gsk_example",
+    })
+    def test_toss_rejects_live_keys_before_creating_an_order(self):
+        self.login_test_user()
+        self.assertEqual(self.client.post("/order/create").status_code, 503)
+        self.orders_table.insert.assert_not_called()
+
     def test_order_create_inserts_owned_order_and_price_snapshot_with_user_jwt(self):
         self.login_test_user()
         self.user_cart_query.execute.return_value.data = [cart_row()]

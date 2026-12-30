@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}테스트 결제 승인 | VIBE-FASHION{% endblock %}
+{% block content %}
+  <section class="container inner-page">
+    <p class="alert alert-info" role="status">테스트 결제를 승인하고 있습니다.</p>
+    <form method="post" action="{{ url_for('shop.confirm_payment') }}" id="confirm-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <input type="hidden" name="paymentKey" value="{{ payment_key }}">
+      <input type="hidden" name="orderId" value="{{ order_number }}">
+      <input type="hidden" name="amount" value="{{ amount }}">
+      <noscript><button class="btn btn-dark" type="submit">결제 승인하기</button></noscript>
+    </form>
+  </section>
+  <script>
+    history.replaceState(null, "", window.location.pathname);
+    document.getElementById("confirm-form").submit();
+  </script>
+{% endblock %}

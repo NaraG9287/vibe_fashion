@@ -3,19 +3,7 @@
 {% block content %}
 <div class="container-fluid py-4 px-3 px-lg-4">
   <div class="row g-4">
-    <aside class="col-lg-2">
-      <nav class="card shadow-sm" aria-label="관리자 메뉴">
-        <div class="card-body">
-          <h2 class="h5 mb-3">관리자 메뉴</h2>
-          <div class="nav nav-pills flex-column gap-1">
-            <a class="nav-link active" href="{{ url_for('admin') }}" aria-current="page">대시보드</a>
-            <span class="nav-link text-body-secondary" aria-disabled="true">상품관리 <small>(준비 중)</small></span>
-            <span class="nav-link text-body-secondary" aria-disabled="true">주문관리 <small>(준비 중)</small></span>
-            <span class="nav-link text-body-secondary" aria-disabled="true">환불관리 <small>(준비 중)</small></span>
-          </div>
-        </div>
-      </nav>
-    </aside>
+    {% include "admin/_sidebar.html" %}
     <section class="col-lg-10">
       <h1 class="h3 mb-2">관리자 대시보드</h1>
       <p class="text-body-secondary small">한국 시간 기준 · 관리자에게 조회 권한이 있는 데이터입니다.</p>

@@ -130,6 +130,25 @@ def _admin_dashboard_data():
     }
 
 
+def _admin_all_rows(table, columns):
+    rows = []
+    while True:
+        response = (
+            g.supabase.table(table)
+            .select(columns, count=CountMethod.exact)
+            .order("id")
+            .range(len(rows), len(rows) + 99)
+            .execute()
+        )
+        if type(response.count) is not int or response.count < 0:
+            raise ValueError("정확한 조회 건수가 반환되지 않았습니다.")
+        if not response.data and len(rows) < response.count:
+            raise ValueError("조회 결과가 누락되었습니다.")
+        rows.extend(response.data)
+        if len(rows) >= response.count:
+            return rows
+
+
 @app.get("/admin")
 @login_required
 @admin_required
@@ -140,6 +159,28 @@ def admin():
         _log_auth_error(exc, "관리자 대시보드 조회")
         return "관리자 대시보드를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.", 503
     return render_template("admin/dashboard.html", **dashboard)
+
+
+@app.get("/admin/products")
+@login_required
+@admin_required
+def admin_products():
+    try:
+        products = _admin_all_rows(
+            "products", "id,name,price,is_active,category:categories(name)"
+        )
+        options = _admin_all_rows(
+            "product_options", "id,product_id,color,size,stock"
+        )
+        options_by_product = {}
+        for option in options:
+            options_by_product.setdefault(option["product_id"], []).append(option)
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError, TypeError, KeyError) as exc:
+        _log_auth_error(exc, "관리자 상품 조회")
+        return "상품 목록을 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.", 503
+    return render_template(
+        "admin/products.html", products=products, options_by_product=options_by_product
+    )
 
 
 if __name__ == "__main__":

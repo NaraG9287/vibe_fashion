@@ -113,7 +113,7 @@ class AuthTest(unittest.TestCase):
         def admin_only():
             return "관리자"
 
-        for path in ("/admin", "/test-admin-required"):
+        for path in ("/admin", "/admin/products", "/test-admin-required"):
             with self.subTest(path=path):
                 response = self.client.get(path)
                 self.assertEqual(response.status_code, 302)
@@ -247,10 +247,114 @@ class AuthTest(unittest.TestCase):
                       "결제일 기준", "주문일 기준", "one@example.com", "2026-01-02 00:00",
                       "대시보드", "상품관리", "주문관리", "환불관리"):
             self.assertIn(value, html)
+        self.assertIn('href="/admin/products"', html)
         self.assertEqual(html.count("VF-"), 5)
         self.assertTrue(all(call[3] == "Bearer access-token" for call in calls))
         sales_calls = [call for call in calls if call[0] == "orders" and "select=total_amount" in call[2]]
         self.assertGreaterEqual(len(sales_calls), 6)
+
+    def test_admin_products_lists_all_visible_products_and_option_stocks(self):
+        self._register_admin_route()
+        products = [{
+            "id": f"product-{index:03}", "name": f"상품 {index}",
+            "price": 12345, "is_active": index != 101,
+            "category": {"name": "상의"} if index != 101 else None,
+        } for index in range(102)]
+        options = [{
+            "id": f"option-{index:03}", "product_id": "product-101",
+            "color": "검정", "size": f"S{index}", "stock": index,
+        } for index in range(102)]
+        calls = []
+
+        def respond(request):
+            table = request.url.path.rsplit("/", 1)[-1]
+            params = request.url.params
+            calls.append((table, params, request.headers["authorization"]))
+            if table == "profiles":
+                return httpx.Response(200, json=[{"role": "admin"}])
+            rows = {"products": products, "product_options": options}[table]
+            self.assertEqual(params.get("order"), "id.asc")
+            self.assertIsNone(params.get("is_active"))
+            offset = int(params.get("offset", "0"))
+            limit = int(params.get("limit", "100"))
+            return httpx.Response(
+                200, json=rows[offset:offset + limit],
+                headers={"content-range": f"0-0/{len(rows)}"},
+            )
+
+        def real_client(url, key, options=None):
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        with patch("app.routes.auth.create_client", side_effect=real_client):
+            response = self.client.get("/admin/products")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        for value in ("상품 101", "상의", "미분류", "12,345원", "검정 / S101: 101개",
+                      "활성", "비활성", "조회 가능한 옵션 없음", 'href="/admin"'):
+            self.assertIn(value, html)
+        self.assertNotIn("상품 등록", html)
+        self.assertEqual(len([call for call in calls if call[0] == "products"]), 2)
+        self.assertEqual(len([call for call in calls if call[0] == "product_options"]), 2)
+        self.assertTrue(all(call[2] == "Bearer access-token" for call in calls))
+        self.assertEqual(self.client.post("/admin/products").status_code, 405)
+
+    def test_admin_products_requires_admin_and_reports_query_errors(self):
+        self._register_admin_route()
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        self.profile_query.execute.return_value.data = [{"role": "customer"}]
+        self.assertEqual(self.client.get("/admin/products").status_code, 403)
+
+        self.profile_query.execute.return_value.data = [{"role": "admin"}]
+        products_table = MagicMock()
+        query = products_table.select.return_value.order.return_value.range.return_value
+        self.supabase.table.side_effect = lambda name: (
+            products_table if name == "products" else self.supabase.table.return_value
+        )
+        for error, count, data in (
+            (APIError({"message": "access-token", "code": "42501", "hint": None, "details": None}), 0, []),
+            (None, None, []),
+            (None, 1, []),
+        ):
+            with self.subTest(error=error, count=count):
+                query.execute.side_effect = error
+                query.execute.return_value.count = count
+                query.execute.return_value.data = data
+                with self.assertLogs("app", level="ERROR") as logs:
+                    response = self.client.get("/admin/products")
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("상품 목록을 불러올 수 없습니다", response.get_data(as_text=True))
+                self.assertNotIn("access-token", "\n".join(logs.output))
+
+    def test_admin_products_empty_and_option_query_failure(self):
+        self._register_admin_route()
+        self.profile_query.execute.return_value.data = [{"role": "admin"}]
+        tables = {name: MagicMock() for name in ("products", "product_options")}
+        for table in tables.values():
+            response = table.select.return_value.order.return_value.range.return_value.execute.return_value
+            response.count = 0
+            response.data = []
+        self.supabase.table.side_effect = lambda name: (
+            tables[name] if name in tables else self.supabase.table.return_value
+        )
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        response = self.client.get("/admin/products")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("조회 가능한 상품이 없습니다", response.get_data(as_text=True))
+        tables["product_options"].select.return_value.order.return_value.range.return_value.execute.side_effect = (
+            APIError({"message": "access-token", "code": "42501", "hint": None, "details": None})
+        )
+        with self.assertLogs("app", level="ERROR"):
+            response = self.client.get("/admin/products")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("상품 목록을 불러올 수 없습니다", response.get_data(as_text=True))
 
     def test_admin_profile_query_failure_returns_service_error(self):
         self._register_admin_route()

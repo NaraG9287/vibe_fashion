@@ -214,8 +214,8 @@ def toss_test_enabled():
 
 
 def toss_test_keys():
-    client_key = os.getenv("TOSSPAYMENTS_CLIENT_KEY", "")
-    secret_key = os.getenv("TOSSPAYMENTS_SECRET_KEY", "")
+    client_key = os.getenv("TOSSPAYMENTS_CLIENT_KEY") or os.getenv("TOSS_CLIENT_KEY", "")
+    secret_key = os.getenv("TOSSPAYMENTS_SECRET_KEY") or os.getenv("TOSS_SECRET_KEY", "")
     if not client_key.startswith("test_gck") or not secret_key.startswith("test_gsk"):
         abort(503, description="토스페이먼츠 결제창형 테스트 키를 확인해 주세요.")
     return client_key, secret_key
@@ -1011,10 +1011,19 @@ def toss_test_fail():
         abort(409, description="결제 세션이 만료되었습니다. 주문번호로 문의해 주세요.")
     if request.args.get("orderId") == payment["order_number"] and payment["state"] == "ready":
         session.pop("toss_test_payment", None)
+    return payment_fail_page(payment["order_number"])
+
+
+def payment_fail_page(order_number=None):
     return render_template(
-        "checkout.html", payment_error="테스트 결제가 취소되었거나 인증에 실패했습니다.",
-        order_number=payment["order_number"],
+        "checkout.html", payment_error=request.args.get("message", "").strip()
+        or "결제가 취소되었거나 인증에 실패했습니다.", order_number=order_number,
     )
+
+
+@shop.get("/payment/fail")
+def payment_fail():
+    return payment_fail_page()
 
 
 @shop.post("/order/<order_id>/refund")

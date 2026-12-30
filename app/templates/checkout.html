@@ -6,7 +6,7 @@
   <p class="eyebrow">PAYMENT FAILED</p>
   <h1 class="page-title">결제를 완료하지 못했습니다.</h1>
   <div class="alert alert-danger" role="alert">{{ payment_error }}</div>
-  <p>주문번호 <strong>{{ order_number }}</strong></p>
+  {% if order_number %}<p>주문번호 <strong>{{ order_number }}</strong></p>{% endif %}
   <a class="btn btn-outline-dark px-4 py-3 me-2" href="{{ url_for('shop.cart') }}">장바구니 확인</a>
   {% elif order_number %}
   <p class="eyebrow">ORDER RECEIVED</p>

@@ -8,6 +8,7 @@ from httpx import ConnectError
 from supabase import ClientOptions, create_client
 
 from app import create_app
+from app.routes.shop import toss_test_keys
 
 
 PRODUCT_ID = "00000000-0000-4000-8000-000000000001"
@@ -43,6 +44,7 @@ class ShopTest(unittest.TestCase):
             "SUPABASE_PUBLISHABLE_KEY": "test-key",
             "SUPABASE_SECRET_KEY": "test-secret-key",
             "APP_ENV": "test",
+            "TOSS_PAYMENT_TEST": "0",
         })
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -496,6 +498,18 @@ class ShopTest(unittest.TestCase):
         with self.client.session_transaction() as session:
             return dict(session["toss_test_payment"])
 
+    def test_payment_fail_displays_message_safely_and_handles_missing_message(self):
+        response = self.client.get("/payment/fail", query_string={
+            "message": "결제 취소 <script>alert(1)</script>",
+        })
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("결제 취소 &lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertNotIn("<script>alert(1)</script>", html)
+        self.assertNotIn("주문번호", html)
+        response = self.client.get("/payment/fail")
+        self.assertIn("결제가 취소되었거나 인증에 실패했습니다.", response.get_data(as_text=True))
+
     @patch.dict("os.environ", {
         "TOSS_PAYMENT_TEST": "1",
         "TOSSPAYMENTS_CLIENT_KEY": "test_gck_example",
@@ -598,6 +612,19 @@ class ShopTest(unittest.TestCase):
         self.login_test_user()
         self.assertEqual(self.client.post("/order/create").status_code, 503)
         self.orders_table.insert.assert_not_called()
+
+    @patch.dict("os.environ", {
+        "TOSS_PAYMENT_TEST": "1",
+        "TOSSPAYMENTS_CLIENT_KEY": "",
+        "TOSSPAYMENTS_SECRET_KEY": "",
+        "TOSS_CLIENT_KEY": "test_gck_example",
+        "TOSS_SECRET_KEY": "test_gsk_example",
+    })
+    def test_toss_accepts_short_test_key_environment_names(self):
+        self.assertEqual(
+            toss_test_keys(),
+            ("test_gck_example", "test_gsk_example"),
+        )
 
     def test_order_create_inserts_owned_order_and_price_snapshot_with_user_jwt(self):
         self.login_test_user()

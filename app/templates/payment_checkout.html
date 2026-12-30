@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}결제 | VIBE-FASHION{% endblock %}
+{% block content %}
+<section class="container inner-page">
+  <h1 class="page-title">결제</h1>
+  <p>주문번호 <strong class="text-break">{{ order.order_number }}</strong></p>
+  <p>결제 금액 <strong>{{ "{:,}".format(amount) }}원</strong></p>
+  {% if amount == 0 %}
+  <div class="alert alert-warning" role="alert">무료 주문은 지원하지 않습니다.</div>
+  {% else %}
+  {% if test_payment %}
+  <div class="alert alert-info">테스트 결제이며 실제 금액은 청구되지 않습니다.</div>
+  {% else %}
+  <div class="alert alert-warning">실제 결제가 진행됩니다.</div>
+  {% endif %}
+  <div id="payment-error" class="alert alert-danger d-none" role="alert"></div>
+  <button id="payment-button" class="btn btn-dark px-4 py-3" type="button">카드 결제창 열기</button>
+  {% endif %}
+</section>
+{% if amount > 0 %}
+<script src="https://js.tosspayments.com/v2/standard"></script>
+<script>
+  const paymentButton = document.getElementById("payment-button");
+  paymentButton.addEventListener("click", async () => {
+    paymentButton.disabled = true;
+    const paymentError = document.getElementById("payment-error");
+    paymentError.classList.add("d-none");
+    try {
+      const payment = TossPayments({{ client_key|tojson }}).payment({
+        customerKey: {{ customer_key|tojson }}
+      });
+      await payment.requestPayment({
+        method: "CARD",
+        amount: { currency: "KRW", value: {{ amount|tojson }} },
+        orderId: {{ order.order_number|tojson }},
+        orderName: {{ order_name|tojson }},
+        successUrl: {{ success_url|tojson }},
+        failUrl: {{ fail_url|tojson }}
+      });
+    } catch (error) {
+      paymentError.textContent = "결제창을 열지 못했거나 결제가 취소되었습니다. 다시 확인해 주세요.";
+      paymentError.classList.remove("d-none");
+      paymentButton.disabled = false;
+    }
+  });
+</script>
+{% endif %}
+{% endblock %}

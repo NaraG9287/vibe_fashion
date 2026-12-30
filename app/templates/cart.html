@@ -58,7 +58,7 @@
       <form method="get" action="{{ url_for('shop.checkout_review') }}">
         <button class="btn btn-dark w-100 mt-4 py-3" id="checkout-button" type="submit" {% if has_blocked %}disabled{% endif %}>주문하기</button>
       </form>
-      <p class="demo-note mb-0">실제 결제는 진행되지 않습니다.</p>
+      <p class="demo-note mb-0">주문서에서 결제 금액을 확인할 수 있습니다.</p>
     </div>
   {% endif %}
   <div class="empty-state {% if items %}d-none{% endif %}" id="cart-empty" aria-live="polite">

@@ -3,4 +3,5 @@ Flask-Session
 python-dotenv
 supabase
 httpx
+requests
 gunicorn

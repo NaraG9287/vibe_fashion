@@ -47,7 +47,7 @@ def fetch_products(*, featured=False, product_ids=None):
             .eq("is_active", True)
         )
         if featured:
-            query = query.eq("is_featured", True).limit(4)
+            query = query.eq("is_featured", True)
         if product_ids is not None:
             query = query.in_("id", product_ids)
         return query.execute().data

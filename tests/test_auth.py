@@ -272,7 +272,8 @@ class AuthTest(unittest.TestCase):
             calls.append((table, params, request.headers["authorization"]))
             if table == "profiles":
                 return httpx.Response(200, json=[{"role": "admin"}])
-            rows = {"products": products, "product_options": options}[table]
+            rows = {"products": products, "product_options": options,
+                    "categories": [{"id": 1, "name": "상의"}]}[table]
             self.assertEqual(params.get("order"), "id.asc")
             self.assertIsNone(params.get("is_active"))
             offset = int(params.get("offset", "0"))
@@ -296,11 +297,10 @@ class AuthTest(unittest.TestCase):
         for value in ("상품 101", "상의", "미분류", "12,345원", "검정 / S101: 101개",
                       "활성", "비활성", "조회 가능한 옵션 없음", 'href="/admin"'):
             self.assertIn(value, html)
-        self.assertNotIn("상품 등록", html)
+        self.assertIn("상품 등록", html)
         self.assertEqual(len([call for call in calls if call[0] == "products"]), 2)
         self.assertEqual(len([call for call in calls if call[0] == "product_options"]), 2)
         self.assertTrue(all(call[2] == "Bearer access-token" for call in calls))
-        self.assertEqual(self.client.post("/admin/products").status_code, 405)
 
     def test_admin_products_requires_admin_and_reports_query_errors(self):
         self._register_admin_route()
@@ -334,7 +334,7 @@ class AuthTest(unittest.TestCase):
     def test_admin_products_empty_and_option_query_failure(self):
         self._register_admin_route()
         self.profile_query.execute.return_value.data = [{"role": "admin"}]
-        tables = {name: MagicMock() for name in ("products", "product_options")}
+        tables = {name: MagicMock() for name in ("products", "product_options", "categories")}
         for table in tables.values():
             response = table.select.return_value.order.return_value.range.return_value.execute.return_value
             response.count = 0
@@ -355,6 +355,97 @@ class AuthTest(unittest.TestCase):
             response = self.client.get("/admin/products")
         self.assertEqual(response.status_code, 503)
         self.assertIn("상품 목록을 불러올 수 없습니다", response.get_data(as_text=True))
+
+    def test_create_product_validates_admin_csrf_and_prices(self):
+        self._register_admin_route()
+        data = {
+            "csrf_token": "csrf", "name": "새 상품", "category_id": "1",
+            "price": "10000", "sale_price": "", "description": "상품 설명",
+            "image_url": "https://example.com/image.jpg",
+        }
+        self.assertEqual(self.client.post("/admin/products", data=data).status_code, 302)
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600,
+                                 admin_product_csrf="csrf")
+        self.profile_query.execute.return_value.data = [{"role": "customer"}]
+        self.assertEqual(self.client.post("/admin/products", data=data).status_code, 403)
+        self.profile_query.execute.return_value.data = [{"role": "admin"}]
+        self.assertEqual(self.client.post("/admin/products", data={**data, "csrf_token": "bad"}).status_code, 403)
+        for changes in (
+            {"price": "0"}, {"price": "-1"}, {"price": "NaN"}, {"price": "Infinity"},
+            {"sale_price": "-1"}, {"sale_price": "10001"}, {"sale_price": "NaN"},
+            {"name": " "}, {"category_id": ""}, {"description": ""},
+            {"image_url": "javascript:alert(1)"}, {"image_url": "http://[invalid"},
+        ):
+            with self.subTest(changes=changes):
+                response = self.client.post("/admin/products", data={**data, **changes})
+                self.assertEqual(response.status_code, 400)
+                self.assertTrue(response.json["error"])
+        self.supabase.rpc.assert_not_called()
+        for sale_price, expected in (("", None), ("0", "0"), ("10000", "10000")):
+            with self.subTest(sale_price=sale_price):
+                self.supabase.rpc.return_value.execute.return_value.data = "product-id"
+                response = self.client.post("/admin/products", data={**data, "sale_price": sale_price})
+                self.assertEqual(response.status_code, 201)
+                self.assertEqual(response.json["id"], "product-id")
+                self.assertEqual(self.supabase.rpc.call_args.args, ("create_product_atomic", {
+                    "p_name": "새 상품", "p_category_id": 1, "p_price": "10000",
+                    "p_sale_price": expected, "p_description": "상품 설명",
+                    "p_image_url": "https://example.com/image.jpg",
+                }))
+        self.assertEqual(
+            self.create_client.call_args.kwargs["options"].headers["Authorization"],
+            "Bearer access-token",
+        )
+
+    def test_create_product_reports_uncertain_rpc_failure(self):
+        self._register_admin_route()
+        self.profile_query.execute.return_value.data = [{"role": "admin"}]
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600,
+                                 admin_product_csrf="csrf")
+        self.supabase.rpc.return_value.execute.side_effect = httpx.ReadTimeout("access-token")
+        with self.assertLogs("app", level="ERROR") as logs:
+            response = self.client.post("/admin/products", data={
+                "csrf_token": "csrf", "name": "상품", "category_id": "1", "price": "1",
+                "description": "설명", "image_url": "https://example.com/image.jpg",
+            })
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("중복 등록 전에 목록을 확인", response.json["error"])
+        self.assertNotIn("access-token", "\n".join(logs.output))
+
+    def test_create_product_uses_authenticated_supabase_rpc(self):
+        self._register_admin_route()
+        calls = []
+
+        def respond(request):
+            calls.append(request)
+            if request.url.path.endswith("/profiles"):
+                return httpx.Response(200, json=[{"role": "admin"}])
+            self.assertTrue(request.url.path.endswith("/rpc/create_product_atomic"))
+            return httpx.Response(200, json="00000000-0000-0000-0000-000000000001")
+
+        def real_client(url, key, options=None):
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600,
+                                 admin_product_csrf="csrf")
+        with patch("app.routes.auth.create_client", side_effect=real_client):
+            response = self.client.post("/admin/products", data={
+                "csrf_token": "csrf", "name": "상품", "category_id": "1", "price": "12.5",
+                "sale_price": "0", "description": "설명",
+                "image_url": "https://example.com/image.jpg",
+            })
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json["id"], "00000000-0000-0000-0000-000000000001")
+        self.assertEqual(json.loads(calls[-1].content)["p_price"], "12.5")
+        self.assertEqual(json.loads(calls[-1].content)["p_sale_price"], "0")
+        self.assertTrue(all(call.headers["authorization"] == "Bearer access-token" for call in calls))
 
     def test_admin_profile_query_failure_returns_service_error(self):
         self._register_admin_route()

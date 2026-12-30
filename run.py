@@ -1,14 +1,17 @@
 """개발용 서버 실행 파일."""
 
 import os
+import re
+import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 from threading import Timer
 from typing import Callable, TypeVar
+from urllib.parse import urlsplit
 import webbrowser
 
-from flask import g, redirect, render_template, session, url_for
+from flask import g, jsonify, redirect, render_template, request, session, url_for
 from httpx import HTTPError, InvalidURL
 from postgrest.exceptions import APIError
 from postgrest.types import CountMethod
@@ -149,6 +152,21 @@ def _admin_all_rows(table, columns):
             return rows
 
 
+def _validate_product_prices(price_text, sale_price_text):
+    def parse_price(value):
+        if len(value) > 100 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+            raise ValueError("가격은 유효한 숫자로 입력해 주세요.")
+        return Decimal(value)
+
+    price = parse_price(price_text)
+    if price <= 0:
+        raise ValueError("정가는 0보다 커야 합니다.")
+    sale_price = parse_price(sale_price_text) if sale_price_text else None
+    if sale_price is not None and sale_price > price:
+        raise ValueError("판매가는 0 이상 정가 이하여야 합니다.")
+    return price, sale_price
+
+
 @app.get("/admin")
 @login_required
 @admin_required
@@ -172,15 +190,74 @@ def admin_products():
         options = _admin_all_rows(
             "product_options", "id,product_id,color,size,stock"
         )
+        categories = _admin_all_rows("categories", "id,name")
         options_by_product = {}
         for option in options:
             options_by_product.setdefault(option["product_id"], []).append(option)
     except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError, TypeError, KeyError) as exc:
         _log_auth_error(exc, "관리자 상품 조회")
         return "상품 목록을 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.", 503
+    if not session.get("admin_product_csrf"):
+        session["admin_product_csrf"] = secrets.token_urlsafe(32)
     return render_template(
-        "admin/products.html", products=products, options_by_product=options_by_product
+        "admin/products.html", products=products, options_by_product=options_by_product,
+        categories=categories, product_csrf=session["admin_product_csrf"]
     )
+
+
+@app.post("/admin/products")
+@login_required
+@admin_required
+def create_admin_product():
+    token = request.form.get("csrf_token", "")
+    expected = session.get("admin_product_csrf", "")
+    if not expected or not secrets.compare_digest(token.encode(), expected.encode()):
+        return jsonify(error="요청을 확인할 수 없습니다. 페이지를 새로고침해 주세요."), 403
+
+    name = request.form.get("name", "").strip()
+    category_id = request.form.get("category_id", "").strip()
+    description = request.form.get("description", "").strip()
+    image_url = request.form.get("image_url", "").strip()
+    try:
+        price, sale_price = _validate_product_prices(
+            request.form.get("price", "").strip(),
+            request.form.get("sale_price", "").strip(),
+        )
+        if not name or len(name) > 200 or not description or len(description) > 2000:
+            raise ValueError("이름과 설명을 올바르게 입력해 주세요.")
+        if (not re.fullmatch(r"[0-9]{1,19}", category_id)
+                or not 1 <= int(category_id) <= 9223372036854775807):
+            raise ValueError("카테고리를 선택해 주세요.")
+        try:
+            url = urlsplit(image_url)
+            valid_url = (
+                len(image_url) <= 2048 and url.scheme in ("http", "https")
+                and url.hostname and not url.username and not url.password
+                and not any(char.isspace() for char in image_url)
+            )
+            _ = url.port
+        except ValueError:
+            valid_url = False
+        if not valid_url:
+            raise ValueError("올바른 이미지 URL을 입력해 주세요.")
+    except (ValueError, InvalidOperation) as exc:
+        return jsonify(error=str(exc)), 400
+
+    try:
+        result = g.supabase.rpc("create_product_atomic", {
+            "p_name": name,
+            "p_category_id": int(category_id),
+            "p_price": str(price),
+            "p_sale_price": str(sale_price) if sale_price is not None else None,
+            "p_description": description,
+            "p_image_url": image_url,
+        }).execute().data
+        if not isinstance(result, str) or not result:
+            raise ValueError("상품 등록 결과가 반환되지 않았습니다.")
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError, TypeError) as exc:
+        _log_auth_error(exc, "관리자 상품 등록")
+        return jsonify(error="상품 등록 결과를 확인할 수 없습니다. 중복 등록 전에 목록을 확인해 주세요."), 503
+    return jsonify(id=result), 201
 
 
 if __name__ == "__main__":

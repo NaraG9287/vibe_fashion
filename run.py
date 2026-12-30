@@ -1,18 +1,21 @@
 """개발용 서버 실행 파일."""
 
 import os
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from threading import Timer
 from typing import Callable, TypeVar
 import webbrowser
 
-from flask import g, redirect, session, url_for
+from flask import g, redirect, render_template, session, url_for
 from httpx import HTTPError, InvalidURL
 from postgrest.exceptions import APIError
+from postgrest.types import CountMethod
 from supabase._sync.client import SupabaseException
 
 from app import create_app
-from app.routes.auth import _log_auth_error, login_required
+from app.routes.auth import KST, _log_auth_error, login_required
 
 app = create_app()
 _VIEW = TypeVar("_VIEW", bound=Callable)
@@ -45,11 +48,98 @@ def admin_required(view: _VIEW) -> _VIEW:
     return wrapped
 
 
+def _exact_count(query):
+    count = query.execute().count
+    if type(count) is not int or count < 0:
+        raise ValueError("정확한 조회 건수가 반환되지 않았습니다.")
+    return count
+
+
+def _today_sales(column, start, end):
+    total = Decimal(0)
+    offset = 0
+    while True:
+        response = (
+            g.supabase.table("orders")
+            .select("total_amount", count=CountMethod.exact)
+            .gte(column, start)
+            .lt(column, end)
+            .in_("status", ["paid", "preparing", "shipped", "delivered"])
+            .order("id")
+            .range(offset, offset + 99)
+            .execute()
+        )
+        if type(response.count) is not int or response.count < 0:
+            raise ValueError("매출 조회 건수가 반환되지 않았습니다.")
+        if not response.data and offset < response.count:
+            raise ValueError("매출 조회 결과가 누락되었습니다.")
+        for row in response.data:
+            amount = Decimal(str(row["total_amount"]))
+            if not amount.is_finite():
+                raise ValueError("매출 금액이 올바르지 않습니다.")
+            total += amount
+        offset += len(response.data)
+        if offset >= response.count:
+            return total
+
+
+def _admin_dashboard_data():
+    now = datetime.now(KST)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    end = (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).isoformat()
+    orders = _exact_count(
+        g.supabase.table("orders").select("id", count=CountMethod.exact, head=True)
+        .gte("created_at", start).lt("created_at", end).neq("status", "cancelled")
+    )
+    paid_sales = _today_sales("paid_at", start, end)
+    ordered_sales = _today_sales("created_at", start, end)
+    refunds = _exact_count(
+        g.supabase.table("refunds").select("id", count=CountMethod.exact, head=True)
+        .eq("status", "requested")
+    )
+    members = _exact_count(
+        g.supabase.table("profiles").select("id", count=CountMethod.exact, head=True)
+    )
+    recent = (
+        g.supabase.table("orders")
+        .select("order_number,profile_id,total_amount,status,created_at")
+        .order("created_at", desc=True)
+        .order("id", desc=True)
+        .limit(5)
+        .execute()
+        .data
+    )
+    profile_ids = list({row["profile_id"] for row in recent if row.get("profile_id")})
+    emails = {}
+    if profile_ids:
+        profiles = g.supabase.table("profiles").select("id,email").in_("id", profile_ids).execute().data
+        emails = {profile["id"]: profile["email"] for profile in profiles}
+    for row in recent:
+        created_at = datetime.fromisoformat(row["created_at"])
+        if created_at.tzinfo is None:
+            raise ValueError("주문 시각에 시간대 정보가 없습니다.")
+        row["created_at"] = created_at.astimezone(KST)
+        row["customer_email"] = emails.get(row.get("profile_id"))
+    return {
+        "today_orders": orders,
+        "paid_sales": paid_sales,
+        "ordered_sales": ordered_sales,
+        "pending_refunds": refunds,
+        "member_count": members,
+        "recent_orders": recent,
+    }
+
+
 @app.get("/admin")
 @login_required
 @admin_required
 def admin():
-    return "관리자 대시보드 (준비 중)"
+    try:
+        dashboard = _admin_dashboard_data()
+    except (APIError, HTTPError, InvalidURL, SupabaseException, ValueError, TypeError, KeyError, InvalidOperation) as exc:
+        _log_auth_error(exc, "관리자 대시보드 조회")
+        return "관리자 대시보드를 불러올 수 없습니다. 잠시 후 다시 시도해 주세요.", 503
+    return render_template("admin/dashboard.html", **dashboard)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import runpy
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -120,22 +121,27 @@ class AuthTest(unittest.TestCase):
         self.supabase.table.assert_not_called()
 
     def test_admin_allows_only_current_admin_profile(self):
-        self._register_admin_route()
+        module = self._register_admin_route()
         with self.client.session_transaction() as flask_session:
             flask_session.update(user_id="user-1", access_token="access-token",
                                  refresh_token="refresh-token", expires_at=time.time() + 3600)
-        for profiles, status in (
-            ([{"role": "admin"}], 200),
-            ([{"role": "customer"}], 403),
-            ([{"role": None}], 403),
-            ([], 403),
-        ):
-            with self.subTest(profiles=profiles):
-                self.profile_query.execute.return_value.data = profiles
-                response = self.client.get("/admin")
-                self.assertEqual(response.status_code, status)
-                if status == 200:
-                    self.assertEqual(response.get_data(as_text=True), "관리자 대시보드 (준비 중)")
+        data = {
+            "today_orders": 0, "paid_sales": 0, "ordered_sales": 0, "pending_refunds": 0,
+            "member_count": 0, "recent_orders": [],
+        }
+        with patch.dict(module["admin"].__wrapped__.__globals__, {"_admin_dashboard_data": lambda: data}):
+            for profiles, status in (
+                ([{"role": "admin"}], 200),
+                ([{"role": "customer"}], 403),
+                ([{"role": None}], 403),
+                ([], 403),
+            ):
+                with self.subTest(profiles=profiles):
+                    self.profile_query.execute.return_value.data = profiles
+                    response = self.client.get("/admin")
+                    self.assertEqual(response.status_code, status)
+                    if status == 200:
+                        self.assertIn("관리자 대시보드", response.get_data(as_text=True))
         self.supabase.table.assert_called_with("profiles")
         select = self.supabase.table.return_value.select
         select.assert_called_with("role")
@@ -146,6 +152,105 @@ class AuthTest(unittest.TestCase):
             "Bearer access-token",
         )
         self.assertEqual(self.client.post("/admin").status_code, 405)
+
+    def test_admin_dashboard_aggregates_all_pages_and_shows_recent_orders(self):
+        module = self._register_admin_route()
+        kst = timezone(timedelta(hours=9))
+        now = datetime(2026, 1, 1, 12, 0, tzinfo=kst)
+        start = datetime(2026, 1, 1, tzinfo=kst)
+        rows = [{
+            "id": f"{index:04}", "order_number": f"VF-{index:04}",
+            "profile_id": "member-1", "total_amount": 100, "status": "paid",
+            "created_at": (start + timedelta(minutes=index)).isoformat(),
+            "paid_at": (start + timedelta(minutes=index)).isoformat(),
+        } for index in range(205)]
+        rows.extend([
+            {"id": "9001", "order_number": "VF-OLD", "profile_id": "member-1",
+             "total_amount": 500, "status": "paid",
+             "created_at": (start - timedelta(seconds=1)).isoformat(), "paid_at": start.isoformat()},
+            {"id": "9002", "order_number": "VF-SHIPPED", "profile_id": "member-2",
+             "total_amount": 700, "status": "shipped",
+             "created_at": start.isoformat(), "paid_at": (start - timedelta(seconds=1)).isoformat()},
+            {"id": "9003", "order_number": "VF-PENDING", "profile_id": "member-2",
+             "total_amount": 0, "status": "pending", "created_at": start.isoformat(), "paid_at": None},
+            {"id": "9004", "order_number": "VF-CANCELLED", "profile_id": "member-2",
+             "total_amount": 9999, "status": "cancelled", "created_at": start.isoformat(), "paid_at": start.isoformat()},
+            {"id": "9005", "order_number": "VF-TOMORROW", "profile_id": "member-2",
+             "total_amount": 9000, "status": "paid",
+             "created_at": (start + timedelta(days=1)).isoformat(),
+             "paid_at": (start + timedelta(days=1)).isoformat()},
+        ])
+        calls = []
+
+        def respond(request):
+            table = request.url.path.rsplit("/", 1)[-1]
+            params = request.url.params
+            calls.append((table, request.method, str(params), request.headers["authorization"]))
+            select = params.get("select")
+            if table == "profiles" and select == "role":
+                return httpx.Response(200, json=[{"role": "admin"}])
+            if table == "profiles":
+                if request.method == "HEAD":
+                    return httpx.Response(200, headers={"content-range": "0-0/3"})
+                return httpx.Response(200, json=[
+                    {"id": "member-1", "email": "one@example.com"},
+                    {"id": "member-2", "email": "two@example.com"},
+                ])
+            if table == "refunds":
+                self.assertEqual(params.get("status"), "eq.requested")
+                return httpx.Response(200, headers={"content-range": "0-0/2"})
+            self.assertEqual(table, "orders")
+            filtered = list(rows)
+            for field in ("created_at", "paid_at"):
+                for condition in params.get_list(field):
+                    operator, value = condition.split(".", 1)
+                    boundary = datetime.fromisoformat(value)
+                    filtered = [
+                        row for row in filtered if row[field] is not None
+                        and (datetime.fromisoformat(row[field]) >= boundary if operator == "gte"
+                             else datetime.fromisoformat(row[field]) < boundary)
+                    ]
+            status = params.get("status")
+            if status == "neq.cancelled":
+                filtered = [row for row in filtered if row["status"] != "cancelled"]
+            elif status:
+                self.assertEqual(status, "in.(paid,preparing,shipped,delivered)")
+                filtered = [row for row in filtered if row["status"] in {
+                    "paid", "preparing", "shipped", "delivered",
+                }]
+            count = len(filtered)
+            if request.method == "HEAD":
+                return httpx.Response(200, headers={"content-range": f"0-0/{count}"})
+            if select == "total_amount":
+                filtered.sort(key=lambda row: row["id"])
+            else:
+                filtered.sort(key=lambda row: (row["created_at"], row["id"]), reverse=True)
+            offset = int(params.get("offset", "0"))
+            limit = int(params.get("limit", "100"))
+            return httpx.Response(200, json=filtered[offset:offset + limit],
+                                  headers={"content-range": f"0-0/{count}"})
+
+        def real_client(url, key, options=None):
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        with patch("app.routes.auth.create_client", side_effect=real_client), \
+                patch.dict(module["admin"].__wrapped__.__globals__, {"datetime": MagicMock(wraps=datetime)}) as scope:
+            scope["datetime"].now.return_value = now
+            response = self.client.get("/admin")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        for value in ("207건", "21,000원", "21,200원", "2건", "3명",
+                      "결제일 기준", "주문일 기준", "one@example.com", "2026-01-02 00:00",
+                      "대시보드", "상품관리", "주문관리", "환불관리"):
+            self.assertIn(value, html)
+        self.assertEqual(html.count("VF-"), 5)
+        self.assertTrue(all(call[3] == "Bearer access-token" for call in calls))
+        sales_calls = [call for call in calls if call[0] == "orders" and "select=total_amount" in call[2]]
+        self.assertGreaterEqual(len(sales_calls), 6)
 
     def test_admin_profile_query_failure_returns_service_error(self):
         self._register_admin_route()
@@ -160,6 +265,31 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn("관리자 권한을 확인할 수 없습니다", response.get_data(as_text=True))
         self.assertNotIn("access-token", "\n".join(logs.output))
+
+    def test_admin_dashboard_query_failures_do_not_show_partial_statistics(self):
+        self._register_admin_route()
+        self.profile_query.execute.return_value.data = [{"role": "admin"}]
+        orders_table = MagicMock()
+        query = orders_table.select.return_value.gte.return_value.lt.return_value.neq.return_value
+        self.supabase.table.side_effect = lambda name: (
+            orders_table if name == "orders" else self.supabase.table.return_value
+        )
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600)
+        for error in (
+            APIError({"message": "access-token", "code": "42501", "hint": None, "details": None}),
+            None,
+        ):
+            with self.subTest(error=error):
+                query.execute.side_effect = error
+                query.execute.return_value.count = None
+                with self.assertLogs("app", level="ERROR") as logs:
+                    response = self.client.get("/admin")
+                self.assertEqual(response.status_code, 503)
+                self.assertIn("대시보드를 불러올 수 없습니다", response.get_data(as_text=True))
+                self.assertNotIn("오늘 신규 주문 수", response.get_data(as_text=True))
+                self.assertNotIn("access-token", "\n".join(logs.output))
 
     def test_auth_forms_use_bootstrap_and_show_korean_query_messages(self):
         for path in ("/auth/login", "/auth/signup", "/auth/forgot-password", "/auth/reset-password"):

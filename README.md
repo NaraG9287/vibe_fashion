@@ -15,6 +15,14 @@ python run.py
 
 설치 후 Windows에서는 프로젝트 폴더의 `run.bat`을 실행할 수 있습니다. 서버가 시작되면 브라우저에서 http://localhost:5000 을 자동으로 엽니다.
 
+### Windows 실행 파일(EXE) 만들기
+
+Python 3.15와 인터넷 연결이 가능한 Windows PC에서 프로젝트 폴더의 `build_exe.bat`을 실행하세요. 필요한 패키지를 설치한 뒤 `dist\VibeFashion.exe`를 생성합니다. 첫 빌드에는 시간이 걸릴 수 있습니다.
+
+실행 파일을 배포할 때는 `dist` 폴더에 `.env` 파일을 직접 만들고, 최소한 `SUPABASE_URL`과 `SUPABASE_PUBLISHABLE_KEY`를 설정하세요. 인증·결제 기능에 필요한 설정은 위 실행 안내를 참고하세요. `.env`는 EXE에 포함되지 않으며, 실행 파일은 EXE와 같은 폴더의 `.env`를 읽습니다. 비밀값이 들어간 `.env`를 다른 사람에게 전달하거나 저장소에 올리지 마세요.
+
+`VibeFashion.exe`를 실행하면 기본 브라우저에서 http://localhost:8080 을 엽니다. 서버 창을 닫으면 앱이 종료됩니다. 빌드 PC와 대상 PC의 Windows 아키텍처가 호환되어야 하며, 상품·Bootstrap·이미지를 불러오려면 인터넷 연결이 필요합니다.
+
 프로젝트 폴더의 `.env`에 `SUPABASE_URL`과 `SUPABASE_PUBLISHABLE_KEY`를 설정하세요. Supabase의 `products` 테이블에 대한 공개 조회 권한이 필요합니다. 상품 상세 페이지의 옵션 선택에는 `product_options` 테이블의 `color`, `size`, `stock`, `additional_price` 컬럼에 대한 공개 조회 권한도 필요합니다. 상품, Bootstrap과 이미지를 불러오려면 PC가 인터넷에 연결되어 있어야 합니다.
 
 이메일 인증을 사용하려면 Supabase Auth의 Site URL을 `http://localhost:5000`으로 설정하고, Redirect URLs 허용 목록에 `http://localhost:5000/auth/confirm`과 `http://localhost:5000/auth/reset-password`를 추가하세요. 다른 주소로 앱에 접속한다면 `SITE_URL` 환경 변수도 그 주소에 맞춰 설정해야 합니다. Supabase의 가입 확인 메일 템플릿 링크는 아래와 같이 OTP 해시를 앱으로 전달해야 합니다.

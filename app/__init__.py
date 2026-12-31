@@ -2,6 +2,7 @@
 
 import os
 import secrets
+import sys
 from pathlib import Path
 
 from cachelib import FileSystemCache
@@ -11,8 +12,11 @@ from flask_session import Session
 
 
 def create_app():
-    # 프로젝트 폴더의 .env를 읽습니다. 이미 설정된 환경 변수는 덮어쓰지 않습니다.
-    load_dotenv()
+    # EXE는 실행 파일 옆의 .env를, 개발 실행은 프로젝트 환경의 .env를 읽습니다.
+    if getattr(sys, "frozen", False):
+        load_dotenv(Path(sys.executable).resolve().parent / ".env")
+    else:
+        load_dotenv()
     app = Flask(__name__)
     app.config.update(
         SECRET_KEY=os.getenv("SECRET_KEY") or secrets.token_hex(32),

@@ -258,6 +258,7 @@ class AuthTest(unittest.TestCase):
         products = [{
             "id": f"product-{index:03}", "name": f"상품 {index}",
             "price": 12345, "is_active": index != 101,
+            "category_id": 1, "sale_price": 0, "description": "상품 설명",
             "category": {"name": "상의"} if index != 101 else None,
         } for index in range(102)]
         options = [{
@@ -273,7 +274,10 @@ class AuthTest(unittest.TestCase):
             if table == "profiles":
                 return httpx.Response(200, json=[{"role": "admin"}])
             rows = {"products": products, "product_options": options,
-                    "categories": [{"id": 1, "name": "상의"}]}[table]
+                    "categories": [{"id": 1, "name": "상의"}],
+                    "product_images": [{"id": 1, "product_id": "product-101",
+                                        "image_url": "https://example.com/image.jpg",
+                                        "is_representative": True}]}[table]
             self.assertEqual(params.get("order"), "id.asc")
             self.assertIsNone(params.get("is_active"))
             offset = int(params.get("offset", "0"))
@@ -298,6 +302,10 @@ class AuthTest(unittest.TestCase):
                       "활성", "비활성", "조회 가능한 옵션 없음", 'href="/admin"'):
             self.assertIn(value, html)
         self.assertIn("상품 등록", html)
+        self.assertIn("상품 수정", html)
+        self.assertIn("https://example.com/image.jpg", html)
+        self.assertLess(html.index("</form>", html.index('id="product-create-form"')),
+                        html.index('id="product-edit-modal"'))
         self.assertEqual(len([call for call in calls if call[0] == "products"]), 2)
         self.assertEqual(len([call for call in calls if call[0] == "product_options"]), 2)
         self.assertTrue(all(call[2] == "Bearer access-token" for call in calls))
@@ -334,7 +342,7 @@ class AuthTest(unittest.TestCase):
     def test_admin_products_empty_and_option_query_failure(self):
         self._register_admin_route()
         self.profile_query.execute.return_value.data = [{"role": "admin"}]
-        tables = {name: MagicMock() for name in ("products", "product_options", "categories")}
+        tables = {name: MagicMock() for name in ("products", "product_options", "categories", "product_images")}
         for table in tables.values():
             response = table.select.return_value.order.return_value.range.return_value.execute.return_value
             response.count = 0
@@ -446,6 +454,86 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(json.loads(calls[-1].content)["p_price"], "12.5")
         self.assertEqual(json.loads(calls[-1].content)["p_sale_price"], "0")
         self.assertTrue(all(call.headers["authorization"] == "Bearer access-token" for call in calls))
+
+    def test_update_product_auth_validation_and_authenticated_writes(self):
+        self._register_admin_route()
+        product_id = "00000000-0000-0000-0000-000000000001"
+        path = f"/admin/products/{product_id}"
+        data = {"csrf_token": "csrf", "name": "변경 상품", "category_id": "1",
+                "price": "100", "sale_price": "0", "description": "설명",
+                "image_url": "https://example.com/new.jpg"}
+        self.assertEqual(self.client.patch(path, data=data).status_code, 302)
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600,
+                                 admin_product_csrf="csrf")
+        self.profile_query.execute.return_value.data = [{"role": "customer"}]
+        self.assertEqual(self.client.patch(path, data=data).status_code, 403)
+        self.profile_query.execute.return_value.data = [{"role": "admin"}]
+        self.assertEqual(self.client.patch(path, data={**data, "csrf_token": "bad"}).status_code, 403)
+        for changes in ({"price": "0"}, {"sale_price": "-1"}, {"sale_price": "101"},
+                        {"image_url": "javascript:alert(1)"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.client.patch(path, data={**data, **changes}).status_code, 400)
+
+        calls = []
+        images = [{"id": 9}]
+
+        def respond(request):
+            calls.append(request)
+            table = request.url.path.rsplit("/", 1)[-1]
+            if table == "profiles":
+                return httpx.Response(200, json=[{"role": "admin"}])
+            if request.method == "GET":
+                return httpx.Response(200, json=[{"id": product_id}] if table == "products" else images)
+            return httpx.Response(200, json=[{"id": product_id if table == "products" else 9}])
+
+        def real_client(url, key, options=None):
+            options.httpx_client = httpx.Client(transport=httpx.MockTransport(respond))
+            return create_client(url, key, options=options)
+
+        with patch("app.routes.auth.create_client", side_effect=real_client):
+            response = self.client.patch(path, data=data)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json["sale_price"], "0")
+            writes = [call for call in calls if call.method == "PATCH"]
+            self.assertEqual(len(writes), 2)
+            self.assertEqual(json.loads(writes[0].content)["thumbnail_url"], data["image_url"])
+            self.assertEqual(json.loads(writes[1].content), {"image_url": data["image_url"]})
+            self.assertEqual(writes[1].url.params["id"], "eq.9")
+            self.assertTrue(all(call.headers["authorization"] == "Bearer access-token" for call in calls))
+            calls.clear()
+            images.clear()
+            response = self.client.patch(path, data={**data, "sale_price": ""})
+            self.assertEqual(response.status_code, 200)
+            self.assertIsNone(response.json["sale_price"])
+            image_insert = next(call for call in calls if call.method == "POST")
+            self.assertEqual(json.loads(image_insert.content)["is_representative"], True)
+            self.assertEqual(self.client.patch(path, data={**data, "sale_price": "100"}).status_code, 200)
+
+    def test_update_product_reports_partial_failure(self):
+        self._register_admin_route()
+        self.profile_query.execute.return_value.data = [{"role": "admin"}]
+        with self.client.session_transaction() as flask_session:
+            flask_session.update(user_id="user-1", access_token="access-token",
+                                 refresh_token="refresh-token", expires_at=time.time() + 3600,
+                                 admin_product_csrf="csrf")
+        products, images = MagicMock(), MagicMock()
+        products.select.return_value.eq.return_value.execute.return_value.data = [{"id": "id"}]
+        products.update.return_value.eq.return_value.execute.return_value.data = [{"id": "id"}]
+        images.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+        images.insert.return_value.execute.side_effect = httpx.ReadTimeout("access-token")
+        self.supabase.table.side_effect = lambda name: {
+            "products": products, "product_images": images,
+        }.get(name, self.supabase.table.return_value)
+        with self.assertLogs("app", level="ERROR") as logs:
+            response = self.client.patch("/admin/products/00000000-0000-0000-0000-000000000001", data={
+                "csrf_token": "csrf", "name": "상품", "category_id": "1", "price": "1",
+                "description": "설명", "image_url": "https://example.com/image.jpg",
+            })
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("일부 정보가 저장되었을 수", response.json["error"])
+        self.assertNotIn("access-token", "\n".join(logs.output))
 
     def test_admin_profile_query_failure_returns_service_error(self):
         self._register_admin_route()
